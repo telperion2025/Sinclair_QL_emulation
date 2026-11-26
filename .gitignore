@@ -1,0 +1,4 @@
+roms/*.rom
+*.rom
+__pycache__/
+*.pyc

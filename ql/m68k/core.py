@@ -1,0 +1,1326 @@
+"""68008 CPU core for the Sinclair QL emulator.
+
+House pattern (docs/ql/design-spec.md §4.1): standalone single-file core,
+table-driven dispatch. The dispatch table is a lazy memo of per-opcode
+bound handlers: the first execution of an opcode word resolves it through
+the classify tree and caches a partially-applied handler, so subsequent
+executions cost a single dict hit.
+
+Timing is expressed in 4-cycle bus slots [S]: every byte read or written
+costs one slot. QL DRAM/video contention is applied by the scheduler, not
+here. The 68008 is internally a 68000 with a byte-wide bus and (on the QL)
+a 20-bit address bus: byte-serialized accesses, big-endian, word-aligned.
+
+Opcode field conventions used below (per the MC68000 PRM):
+  - ALU groups (0,1,2,3,5,7,8,9,B,C,D): ss bits 00=L, 01=B, 10=W.
+  - Single-operand/X forms (group 4, ADDX/SUBX): ss 00=B, 01=W, 10=L.
+  - Shifts (group E reg form): ss 00=B, 01=W, 10=L; memory form ss=11.
+Known approximations, to settle in the accuracy pass (design-spec S6):
+per-instruction internal cycle costs, and flag edge cases on ROX count 0.
+"""
+
+import functools
+
+BYTE, WORD, LONG = 1, 2, 4
+S_ALU = {0: LONG, 1: BYTE, 2: WORD}        # groups 0..D ALU forms
+S_1OP = {0: BYTE, 1: WORD, 2: LONG}        # group 4 + ADDX/SUBX/shifts
+MASK = {BYTE: 0xFF, WORD: 0xFFFF, LONG: 0xFFFFFFFF}
+
+V_ILLEGAL = 4
+V_ZERODIV = 5
+V_CHK = 6
+V_TRAPV = 7
+V_PRIV = 8
+V_TRACE = 9
+V_LINEA = 10
+V_LINEF = 11
+V_TRAP0 = 32
+AUTOVEC_BASE = 25   # autovector 24+level: level 1 -> 25
+
+
+class AddressError(Exception):
+    pass
+
+
+class M68KError(Exception):
+    pass
+
+
+def s8(v):
+    return v - 0x100 if v & 0x80 else v
+
+
+def s16(v):
+    return v - 0x10000 if v & 0x8000 else v
+
+
+def s32(v):
+    return v - 0x100000000 if v & 0x80000000 else v
+
+
+class CPU:
+    """One 68008. bus must provide read8(addr)/write8(addr, val)."""
+
+    def __init__(self, bus, addr_bits=20):
+        self.bus = bus
+        self.addr_mask = (1 << addr_bits) - 1
+        self.d = [0] * 8
+        self.a = [0] * 8
+        self.x = self.c = self.v = self.z = self.n = 0
+        self.ipl_mask = 7
+        self.s = 1
+        self.t = 0
+        self.pc = 0
+        self.usp = 0
+        self.pending_ipl = 0
+        self.stopped = False
+        self.cycles = 0
+        self._dispatch = {}
+
+    # ---------------------------------------------------------------- SR
+
+    @property
+    def sr(self):
+        return (self.t << 15) | (self.s << 13) | (self.ipl_mask << 8) | \
+            (self.x << 4) | (self.n << 3) | (self.z << 2) | (self.v << 1) | self.c
+
+    @sr.setter
+    def sr(self, v):
+        self.t = (v >> 15) & 1
+        self.s = (v >> 13) & 1
+        self.ipl_mask = (v >> 8) & 7
+        self.x = (v >> 4) & 1
+        self.n = (v >> 3) & 1
+        self.z = (v >> 2) & 1
+        self.v = (v >> 1) & 1
+        self.c = v & 1
+
+    @property
+    def ccr(self):
+        return (self.x << 4) | (self.n << 3) | (self.z << 2) | (self.v << 1) | self.c
+
+    @ccr.setter
+    def ccr(self, v):
+        self.x = (v >> 4) & 1
+        self.n = (v >> 3) & 1
+        self.z = (v >> 2) & 1
+        self.v = (v >> 1) & 1
+        self.c = v & 1
+
+    # -------------------------------------------------------------- memory
+
+    def rd8(self, addr):
+        self.cycles += 1
+        return self.bus.read8(addr & self.addr_mask) & 0xFF
+
+    def wr8(self, addr, val):
+        self.cycles += 1
+        self.bus.write8(addr & self.addr_mask, val & 0xFF)
+
+    def rd16(self, addr):
+        if addr & 1:
+            raise AddressError('r%06x' % addr)
+        return (self.rd8(addr) << 8) | self.rd8(addr + 1)
+
+    def wr16(self, addr, val):
+        if addr & 1:
+            raise AddressError('w%06x' % addr)
+        self.wr8(addr, (val >> 8) & 0xFF)
+        self.wr8(addr + 1, val & 0xFF)
+
+    def rd32(self, addr):
+        if addr & 1:
+            raise AddressError('r%06x' % addr)
+        return (self.rd16(addr) << 16) | self.rd16(addr + 2)
+
+    def wr32(self, addr, val):
+        if addr & 1:
+            raise AddressError('w%06x' % addr)
+        self.wr16(addr, (val >> 16) & 0xFFFF)
+        self.wr16(addr + 2, val & 0xFFFF)
+
+    def _rd(self, size, addr):
+        return {BYTE: self.rd8, WORD: self.rd16, LONG: self.rd32}[size](addr)
+
+    def _wr(self, size, addr, val):
+        {BYTE: self.wr8, WORD: self.wr16, LONG: self.wr32}[size](addr, val)
+
+    def fetch16(self):
+        v = self.rd16(self.pc)
+        self.pc = (self.pc + 2) & 0xFFFFFFFF
+        return v
+
+    # --------------------------------------------------------------- stack
+
+    def push16(self, val):
+        self.a[7] = (self.a[7] - 2) & 0xFFFFFFFF
+        self.wr16(self.a[7], val)
+
+    def push32(self, val):
+        self.a[7] = (self.a[7] - 4) & 0xFFFFFFFF
+        self.wr32(self.a[7], val)
+
+    def pop16(self):
+        v = self.rd16(self.a[7])
+        self.a[7] = (self.a[7] + 2) & 0xFFFFFFFF
+        return v
+
+    def pop32(self):
+        v = self.rd32(self.a[7])
+        self.a[7] = (self.a[7] + 4) & 0xFFFFFFFF
+        return v
+
+    # ---------------------------------------------------------- exceptions
+
+    def exception(self, vector, pushed_pc=None):
+        old_sr = self.sr
+        if not self.s:
+            self.usp = self.a[7]
+        self.s = 1
+        self.t = 0
+        if pushed_pc is None:
+            pushed_pc = self.pc
+        self.push32(pushed_pc)
+        self.push16(old_sr)
+        self.pc = self.rd32(vector * 4)
+
+    def reset(self):
+        self.s = 1
+        self.t = 0
+        self.ipl_mask = 7
+        self.stopped = False
+        self._dispatch.clear()
+        self.a[7] = self.rd32(0)
+        self.pc = self.rd32(4)
+
+    # -------------------------------------------------------- flag helpers
+
+    def _setnz(self, res, mask):
+        res &= mask
+        self.n = 1 if res & ((mask >> 1) + 1) else 0
+        self.z = 1 if res == 0 else 0
+
+    def _flags_logic(self, res, mask):
+        self._setnz(res, mask)
+        self.c = 0
+        self.v = 0
+
+    def _flags_add(self, src, dst, mask):
+        res = (src & mask) + (dst & mask)
+        self._setnz(res, mask)
+        self.c = 1 if res > mask else 0
+        sb = (mask >> 1) + 1
+        self.v = 1 if ((src & sb) == (dst & sb)) and ((res & sb) != (src & sb)) else 0
+        return res & mask
+
+    def _flags_sub(self, src, dst, mask):    # dst - src
+        res = (dst & mask) - (src & mask)
+        self._setnz(res, mask)
+        self.c = 1 if (dst & mask) < (src & mask) else 0
+        sb = (mask >> 1) + 1
+        self.v = 1 if ((src & sb) != (dst & sb)) and ((res & sb) != (dst & sb)) else 0
+        return res & mask
+
+    # ------------------------------------------------------------- EA model
+    # Resolved EA: ('d', reg) | ('a', reg) | ('m', addr) | ('i', value)
+
+    def ea_resolve(self, size, mode, reg):
+        if mode == 0:
+            return ('d', reg)
+        if mode == 1:
+            return ('a', reg)
+        if mode == 2:
+            return ('m', self.a[reg])
+        if mode == 3:
+            addr = self.a[reg]
+            self.a[reg] = (self.a[reg] + size) & 0xFFFFFFFF
+            return ('m', addr)
+        if mode == 4:
+            step = 2 if (reg == 7 and size == BYTE) else size
+            self.a[reg] = (self.a[reg] - step) & 0xFFFFFFFF
+            return ('m', self.a[reg])
+        if mode == 5:
+            off = s16(self.fetch16())
+            return ('m', (self.a[reg] + off) & 0xFFFFFFFF)
+        if mode == 6:
+            ext = self.fetch16()
+            idxreg = (ext >> 12) & 7
+            idx = self.a[idxreg] if ext & 0x1000 else self.d[idxreg]
+            idx = s16(idx & 0xFFFF) if not ext & 0x800 else s32(idx)
+            return ('m', (self.a[reg] + s8(ext & 0xFF) + idx) & 0xFFFFFFFF)
+        # mode 7
+        if reg == 0:
+            return ('m', s16(self.fetch16()) & 0xFFFFFFFF)
+        if reg == 1:
+            hi = self.fetch16()
+            return ('m', (hi << 16) | self.fetch16())
+        if reg == 2:
+            return ('m', (self.pc + s16(self.fetch16())) & 0xFFFFFFFF)
+        if reg == 3:
+            ext = self.fetch16()
+            idxreg = (ext >> 12) & 7
+            idx = self.a[idxreg] if ext & 0x1000 else self.d[idxreg]
+            idx = s16(idx & 0xFFFF) if not ext & 0x800 else s32(idx)
+            return ('m', (self.pc + s8(ext & 0xFF) + idx) & 0xFFFFFFFF)
+        if reg == 4:
+            if size == LONG:
+                return ('i', (self.fetch16() << 16) | self.fetch16())
+            return ('i', self.fetch16() & MASK[size])
+        raise M68KError('EA 7/%d' % reg)
+
+    def read_ea(self, size, ea):
+        kind, val = ea
+        if kind == 'd':
+            return self.d[val] & MASK[size]
+        if kind == 'a':
+            return self.a[val] & MASK[size]
+        if kind == 'm':
+            return self._rd(size, val)
+        if kind == 'i':
+            return val & MASK[size]
+        raise M68KError('EA read')
+
+    def write_ea(self, size, ea, value):
+        kind, val = ea
+        value &= MASK[size]
+        if kind == 'd':
+            self.d[val] = (self.d[val] & ~MASK[size]) | value
+        elif kind == 'a':
+            self.a[val] = value & 0xFFFFFFFF
+        elif kind == 'm':
+            self._wr(size, val, value)
+        else:
+            raise M68KError('EA write')
+
+    # ------------------------------------------------------------ condition
+
+    def cond(self, cc):
+        c, v, z, n = self.c, self.v, self.z, self.n
+        if cc == 0:
+            return True
+        if cc == 1:
+            return False
+        if cc == 2:
+            return not c and not z
+        if cc == 3:
+            return c or z
+        if cc == 4:
+            return not c
+        if cc == 5:
+            return c
+        if cc == 6:
+            return not z
+        if cc == 7:
+            return z
+        if cc == 8:
+            return not v
+        if cc == 9:
+            return v
+        if cc == 10:
+            return not n
+        if cc == 11:
+            return n
+        if cc == 12:
+            return (n and v) or (not n and not v)
+        if cc == 13:
+            return (n and not v) or (not n and v)
+        if cc == 14:
+            return not z and (n == v)
+        return z or (n != v)
+
+    # ------------------------------------------------------------- stepping
+
+    def step(self):
+        if self.stopped:
+            self.cycles += 4
+            return
+        if self.pending_ipl > self.ipl_mask:
+            self.exception(24 + self.pending_ipl)   # autovector 24+level
+            return
+        traced = self.t
+        pc0 = self.pc
+        op = self.fetch16()
+        fn = self._dispatch.get(op)
+        if fn is None:
+            fn = self._classify(op)
+            self._dispatch[op] = fn
+        fn()
+        if traced:
+            self.exception(V_TRACE, pushed_pc=pc0)
+
+    def run(self, slots):
+        target = self.cycles + slots
+        while self.cycles < target:
+            self.step()
+
+    # -------------------------------------------------------- dispatch root
+
+    def _classify(self, op):
+        hi = op >> 12
+        if hi == 0x0:
+            return self._cls_group0(op)
+        if hi == 0x1:
+            return self._op_move(BYTE, op)
+        if hi == 0x2:
+            return self._op_move(LONG, op)
+        if hi == 0x3:
+            return self._op_move(WORD, op)
+        if hi == 0x4:
+            return self._cls_group4(op)
+        if hi == 0x5:
+            return self._cls_group5(op)
+        if hi == 0x6:
+            return functools.partial(self._op_bcc, op)
+        if hi == 0x7:
+            return functools.partial(self._op_moveq, op)
+        if hi == 0x8:
+            return self._cls_group8(op)
+        if hi == 0x9:
+            return self._cls_group9D(op, 'sub')
+        if hi == 0xA:
+            return functools.partial(self._op_lineA, op)
+        if hi == 0xB:
+            return self._cls_groupB(op)
+        if hi == 0xC:
+            return self._cls_groupC(op)
+        if hi == 0xD:
+            return self._cls_group9D(op, 'add')
+        if hi == 0xE:
+            return functools.partial(self._op_shift, op)
+        return functools.partial(self._op_lineF, op)
+
+    def _op_illegal(self, op):
+        self.exception(V_ILLEGAL, pushed_pc=self.pc - 2)
+
+    # ------------------------------------------------------------- group 0
+
+    def _cls_group0(self, op):
+        m, r = (op >> 3) & 7, op & 7
+        if op & 0x0100:                      # bit ops Dn / MOVEP (bit8=1)
+            if m == 1:                        # MOVEP territory
+                return functools.partial(self._op_movep, op)
+            ss = (op >> 6) & 3
+            kind = ['t', 'g', 'c', 's'][ss]
+            return functools.partial(self._op_bitdn, op, kind)
+        sub = (op >> 9) & 7                   # 0 ORI, 1 ANDI, 2 SUBI, 3 ADDI,
+        # 5 EORI, 6 CMPI                       # 4 is unused here
+        if m == 7 and r == 4:                 # immediate to CCR/SR
+            if op in (0x003C, 0x023C, 0x0A3C):
+                return functools.partial(self._op_imm_sr, op, None, 'ccr')
+            if op in (0x007C, 0x027C, 0x0A7C):
+                return functools.partial(self._op_imm_sr, op, None, 'sr')
+            return functools.partial(self._op_illegal, op)
+        if m == 1:
+            return functools.partial(self._op_illegal, op)
+        if sub == 4:                          # immediate bit ops 0x08xx
+            kind = ['t', 'g', 'c', 's'][(op >> 6) & 3]
+            return functools.partial(self._op_bitimm, op, kind)
+        if sub == 6:
+            return functools.partial(self._op_cmpi, op)
+        kind = {0: 'or', 1: 'and', 2: 'sub', 3: 'add', 5: 'eor'}[sub]
+        return functools.partial(self._op_imm_alu, op, kind)
+
+    def _op_imm_sr(self, op, _, target):
+        imm = self.fetch16()
+        kind = {0: 'or', 1: 'and', 2: 'sub', 3: 'add', 5: 'eor'}[(op >> 9) & 7]
+        if target == 'sr':
+            if not self.s:
+                self.exception(V_PRIV)
+                return
+            cur = self.sr
+        else:
+            cur = self.ccr
+            imm &= 0x1F
+        if kind == 'or':
+            new = cur | imm
+        elif kind == 'and':
+            new = cur & imm
+        else:
+            new = cur ^ imm
+        if target == 'sr':
+            self.sr = new
+        else:
+            self.ccr = new
+
+    def _imm_word(self, size):
+        if size == LONG:
+            return (self.fetch16() << 16) | self.fetch16()
+        if size == BYTE:
+            return self.fetch16() & 0xFF
+        return self.fetch16()
+
+    def _op_imm_alu(self, op, kind):
+        size = S_1OP[(op >> 6) & 3]           # immediate group: 00=B,01=W,10=L
+        imm = self._imm_word(size)
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        dst = self.read_ea(size, ea)
+        mask = MASK[size]
+        if kind == 'sub':
+            res = self._flags_sub(imm, dst, mask)
+        elif kind == 'add':
+            res = self._flags_add(imm, dst, mask)
+        else:
+            res = {'or': imm | dst, 'and': imm & dst, 'eor': imm ^ dst}[kind]
+            self._flags_logic(res, mask)
+        self.write_ea(size, ea, res)
+
+    def _op_cmpi(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        imm = self._imm_word(size)
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        dst = self.read_ea(size, ea)
+        self._flags_sub(imm, dst, MASK[size])
+
+    def _op_bitdn(self, op, kind):
+        dn = (op >> 9) & 7
+        m = (op >> 3) & 7
+        size = LONG if m == 0 else BYTE
+        ea = self.ea_resolve(size, m, op & 7)
+        self._bitop(size, self.d[dn], ea, kind)
+
+    def _op_bitimm(self, op, kind):
+        num = (self.fetch16() >> 8) & 0xFF
+        m = (op >> 3) & 7
+        size = LONG if m == 0 else BYTE
+        ea = self.ea_resolve(size, m, op & 7)
+        self._bitop(size, num, ea, kind)
+
+    def _bitop(self, size, num, ea, kind):
+        val = self.read_ea(size, ea)
+        nbits = 8 if size == BYTE else 32
+        bv = 1 << (num % nbits)
+        self.z = 0 if (val & bv) else 1
+        if kind == 't':
+            return
+        if kind == 'c':
+            val &= ~bv
+        elif kind == 'g':
+            val ^= bv
+        else:
+            val |= bv
+        self.write_ea(size, ea, val & MASK[size])
+
+    def _op_movep(self, op):
+        to_reg = not op & 0x0080
+        size = LONG if op & 0x0040 else WORD
+        an = op & 7
+        dn = (op >> 9) & 7
+        addr = (self.a[an] + s16(self.fetch16())) & 0xFFFFFFFF
+        if to_reg:
+            v = 0
+            for i in range(size):
+                v = (v << 8) | self.rd8(addr + 2 * i)
+            self.d[dn] = v & 0xFFFFFFFF
+        else:
+            v = self.d[dn]
+            for i in range(size):
+                self.wr8(addr + 2 * i, (v >> (8 * (size - 1 - i))) & 0xFF)
+
+    # --------------------------------------------------------------- MOVE
+
+    def _op_move(self, size, op):
+        def h():
+            sm, sr_ = (op >> 3) & 7, op & 7
+            dm, dr_ = (op >> 6) & 7, (op >> 9) & 7
+            src = self.ea_resolve(size, sm, sr_)
+            val = self.read_ea(size, src)
+            if dm == 1:                       # MOVEA
+                if size == BYTE:
+                    self._op_illegal(op)
+                    return
+                if size == WORD:
+                    val = s16(val) & 0xFFFFFFFF
+                self.a[dr_] = val & 0xFFFFFFFF
+                return
+            if dm == 7 and dr_ == 1:
+                self._op_illegal(op)
+                return
+            dst = self.ea_resolve(size, dm, dr_)
+            self.write_ea(size, dst, val)
+            self._flags_logic(val, MASK[size])
+        return h
+
+    # ------------------------------------------------------------ group 4
+
+    def _cls_group4(self, op):
+        m = (op >> 3) & 7
+        ss = (op >> 6) & 3
+        nib = (op >> 8) & 0xF
+        if (op & 0xFF00) == 0x4E00:
+            return self._cls_group4E(op)
+        if nib == 0x0:                        # NEGX / MOVE from SR
+            if ss == 3:
+                return functools.partial(self._op_move_sr_from, op, False)
+            return functools.partial(self._op_negx, op)
+        if nib == 0x1:                         # CHK / LEA
+            if ss == 2:
+                return functools.partial(self._op_chk, op)
+            if ss == 3:
+                return functools.partial(self._op_lea, op)
+            return functools.partial(self._op_illegal, op)
+        if nib == 0x2:                         # CLR (0x42C0 = MOVE CCR, 68010)
+            return functools.partial(self._op_clr, op)
+        if nib == 0x4:                         # NEG / MOVE to CCR
+            if ss == 3:
+                return functools.partial(self._op_move_sr_to, op, True)
+            return functools.partial(self._op_neg, op)
+        if nib == 0x6:                         # MOVE to SR
+            if ss == 3:
+                return functools.partial(self._op_move_sr_to, op, False)
+            return functools.partial(self._op_illegal, op)
+        if nib == 0x8:                         # NBCD/SWAP/PEA/EXT/MOVEM-store
+            if ss == 0:
+                return functools.partial(self._op_nbcd, op)
+            if ss == 1:
+                if m == 0:
+                    return functools.partial(self._op_swap, op)
+                return functools.partial(self._op_pea, op)
+            if m == 0:
+                return functools.partial(self._op_ext, op, WORD if ss == 2 else LONG)
+            return functools.partial(self._op_movem, op, True)
+        if nib == 0xA:                         # TST / TAS (0x4AFC = ILLEGAL)
+            if op == 0x4AFC:
+                return functools.partial(self._op_illegal, op)
+            if ss == 3:
+                return functools.partial(self._op_tas, op)
+            return functools.partial(self._op_tst, op)
+        if nib == 0xC:                         # MOVEM load
+            if ss in (2, 3):
+                return functools.partial(self._op_movem, op, False)
+            return functools.partial(self._op_illegal, op)
+        return functools.partial(self._op_illegal, op)
+
+    def _cls_group4E(self, op):
+        if 0x4E50 <= op <= 0x4E57:
+            return functools.partial(self._op_link, op)
+        if 0x4E58 <= op <= 0x4E5F:
+            return functools.partial(self._op_unlk, op)
+        if 0x4E60 <= op <= 0x4E67:
+            return functools.partial(self._op_moveusp, op, True)
+        if 0x4E68 <= op <= 0x4E6F:
+            return functools.partial(self._op_moveusp, op, False)
+        if op == 0x4E70:
+            return functools.partial(self._op_reset, op)
+        if op == 0x4E71:
+            return functools.partial(self._op_nop, op)
+        if 0x4E40 <= op <= 0x4E4F:            # TRAP #0..15
+            return functools.partial(self._op_trap, op)
+        if op == 0x4E72:
+            return functools.partial(self._op_stop, op)
+        if op == 0x4E73:
+            return functools.partial(self._op_rte, op)
+        if op == 0x4E75:
+            return functools.partial(self._op_rts, op)
+        if op == 0x4E76:
+            return functools.partial(self._op_trapv, op)
+        if op == 0x4E77:
+            return functools.partial(self._op_rtr, op)
+        if (op & 0xFFC0) == 0x4E80 and ((op >> 3) & 7) != 1:
+            return functools.partial(self._op_jsr, op)
+        if (op & 0xFFC0) == 0x4EC0 and ((op >> 3) & 7) != 1:
+            return functools.partial(self._op_jmp, op)
+        return functools.partial(self._op_illegal, op)
+
+    def _op_negx(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        mask = MASK[size]
+        res = (-val - self.x) & mask
+        self.c = 0 if (val == 0 and self.x == 0) else 1
+        self.x = self.c
+        self.v = 1 if (val & (mask >> 1) + 1) and (res & (mask >> 1) + 1) else 0
+        self.n = 1 if res & ((mask >> 1) + 1) else 0
+        self.z = 0 if res else self.z
+        self.write_ea(size, ea, res)
+
+    def _op_clr(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        self.write_ea(size, ea, 0)
+        self._flags_logic(0, MASK[size])
+
+    def _op_neg(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        self._flags_sub(val, 0, MASK[size])
+        self.x = self.c
+        self.write_ea(size, ea, (-val) & MASK[size])
+
+    def _op_swap(self, op):
+        r = op & 7
+        self.d[r] = ((self.d[r] & 0xFFFF) << 16) | ((self.d[r] >> 16) & 0xFFFF)
+        self._flags_logic(self.d[r], 0xFFFFFFFF)
+
+    def _op_pea(self, op):
+        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        self.push32(ea[1] & 0xFFFFFFFF)
+
+    def _op_nbcd(self, op):
+        ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)
+        val = self.read_ea(BYTE, ea)
+        lo = ((val >> 4) & 0x0F) * 10 + (val & 0x0F)
+        res = (0 - lo - self.x) % 100
+        res = ((res // 10) << 4) | (res % 10)
+        self.z = 0 if res else self.z
+        self.c = 0 if (lo == 0 and self.x == 0) else 1
+        self.x = self.c
+        self.write_ea(BYTE, ea, res)
+
+    def _op_ext(self, op, size):
+        r = op & 7
+        if size == WORD:
+            v = self.d[r] & 0xFF
+            self.d[r] = (self.d[r] & 0xFFFF0000) | (0xFF00 if v & 0x80 else 0) | v
+            self._flags_logic(self.d[r] & 0xFFFF, 0xFFFF)
+        else:
+            v = self.d[r] & 0xFFFF
+            self.d[r] = (0xFFFF0000 if v & 0x8000 else 0) | v
+            self._flags_logic(self.d[r], 0xFFFFFFFF)
+
+    def _op_movem(self, op, store):
+        size = LONG if op & 0x0040 else WORD
+        mask = self.fetch16()
+        m, reg = (op >> 3) & 7, op & 7
+        if store:
+            if m == 3:
+                self._op_illegal(op)
+                return
+            if m == 4:                        # -(An): reverse order, dec per reg
+                addr = self.a[reg]
+                for i in range(15, -1, -1):
+                    if mask & (1 << i):
+                        v = self.a[i - 8] if i >= 8 else self.d[i]
+                        addr = (addr - size) & 0xFFFFFFFF
+                        if size == WORD:
+                            self.wr16(addr, v & 0xFFFF)
+                        else:
+                            self.wr32(addr, v)
+                self.a[reg] = addr
+                return
+            ea = self.ea_resolve(size, m, reg)
+            if ea[0] != 'm':
+                self._op_illegal(op)
+                return
+            addr = ea[1]
+            for i in range(16):
+                if mask & (1 << i):
+                    v = self.a[i - 8] if i >= 8 else self.d[i]
+                    if size == WORD:
+                        self.wr16(addr, v & 0xFFFF)
+                        addr += 2
+                    else:
+                        self.wr32(addr, v)
+                        addr += 4
+        else:
+            if m == 4:                        # -(An): reverse order
+                regs = []
+                addr = self.a[reg]
+                for i in range(16):
+                    if mask & (1 << i):
+                        addr = (addr - size) & 0xFFFFFFFF
+                        if size == WORD:
+                            v = s16(self.rd16(addr))
+                        else:
+                            v = self.rd32(addr)
+                        regs.append((i, v))
+                for i, v in regs:
+                    if i >= 8:
+                        self.a[i - 8] = v & 0xFFFFFFFF
+                    else:
+                        self.d[i] = v & 0xFFFFFFFF
+                self.a[reg] = addr
+            else:
+                ea = self.ea_resolve(size, m, reg)
+                if ea[0] != 'm':
+                    self._op_illegal(op)
+                    return
+                addr = ea[1]
+                for i in range(16):
+                    if mask & (1 << i):
+                        if size == WORD:
+                            v = s16(self.rd16(addr))
+                            addr += 2
+                        else:
+                            v = self.rd32(addr)
+                            addr += 4
+                        if i >= 8:
+                            self.a[i - 8] = v & 0xFFFFFFFF
+                        else:
+                            self.d[i] = v & 0xFFFFFFFF
+
+    def _op_move_sr_from(self, op, ccr):
+        if (op & 0x38) == 0x08:               # An destination illegal
+            self._op_illegal(op)
+            return
+        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+        if ea[0] == 'a':
+            self._op_illegal(op)
+            return
+        if not ccr and not self.s:
+            self.exception(V_PRIV)
+            return
+        self.write_ea(WORD, ea, self.ccr if ccr else self.sr)
+
+    def _op_move_sr_to(self, op, ccr):
+        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+        val = self.read_ea(WORD, ea)
+        if ccr:
+            self.ccr = val
+        else:
+            if not self.s:
+                self.exception(V_PRIV)
+                return
+            self.sr = val
+
+    def _op_chk(self, op):
+        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+        val = self.read_ea(WORD, ea)
+        reg = (op >> 9) & 7
+        self.n = 1 if val & 0x8000 else 0
+        if s16(val) < 0 or s16(val) > s16(self.d[reg] & 0xFFFF):
+            self.exception(V_CHK, pushed_pc=self.pc - 2)
+
+    def _op_lea(self, op):
+        if (op >> 3) & 7 in (0, 1):
+            self._op_illegal(op)
+            return
+        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        self.a[(op >> 9) & 7] = ea[1] & 0xFFFFFFFF
+
+    def _op_tst(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        self._flags_logic(self.read_ea(size, ea), MASK[size])
+
+    def _op_tas(self, op):
+        ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)
+        val = self.read_ea(BYTE, ea)
+        self._flags_logic(val, 0xFF)
+        self.write_ea(BYTE, ea, val | 0x80)
+
+    def _op_link(self, op):
+        r = op & 7
+        self.push32(self.a[r])
+        self.a[r] = self.a[7]
+        self.a[7] = (self.a[7] - 4) & 0xFFFFFFFF
+
+    def _op_unlk(self, op):
+        r = op & 7
+        self.a[7] = self.a[r]
+        self.a[r] = self.pop32()
+
+    def _op_moveusp(self, op, to_usp):
+        if not self.s:
+            self.exception(V_PRIV)
+            return
+        r = op & 7
+        if to_usp:
+            self.usp = self.a[r]
+        else:
+            self.a[r] = self.usp
+
+    def _op_reset(self, op):
+        if not self.s:
+            self.exception(V_PRIV)
+            return
+        if hasattr(self.bus, 'reset_devices'):
+            self.bus.reset_devices()
+
+    def _op_nop(self, op):
+        pass
+
+    def _op_trap(self, op):
+        self.exception(V_TRAP0 + (op & 0xF))
+
+    def _op_stop(self, op):
+        if not self.s:
+            self.exception(V_PRIV)
+            return
+        self.sr = self.fetch16()
+        self.stopped = True
+
+    def _op_rte(self, op):
+        if not self.s:
+            self.exception(V_PRIV)
+            return
+        sr = self.pop16()
+        pc = self.pop32()
+        self.sr = sr
+        self.pc = pc
+
+    def _op_rts(self, op):
+        self.pc = self.pop32()
+
+    def _op_rtr(self, op):
+        self.ccr = self.pop16()
+        self.pc = self.pop32()
+
+    def _op_trapv(self, op):
+        if self.v:
+            self.exception(V_TRAPV, pushed_pc=self.pc - 2)
+
+    def _op_jsr(self, op):
+        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        self.push32(self.pc)
+        self.pc = ea[1] & 0xFFFFFFFF
+
+    def _op_jmp(self, op):
+        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        self.pc = ea[1] & 0xFFFFFFFF
+
+    # ------------------------------------------------------------ group 5
+
+    def _cls_group5(self, op):
+        if (op & 0x00C0) == 0x00C0:           # ss=11: Scc / DBcc
+            if (op >> 3) & 7 == 1:
+                return functools.partial(self._op_dbcc, op)
+            return functools.partial(self._op_scc, op)
+        if op & 0x0100:                       # SUBQ
+            return functools.partial(self._op_q, op, False)
+        return functools.partial(self._op_q, op, True)   # ADDQ
+
+    def _op_q(self, op, add):
+        data = ((op >> 9) & 7) or 8
+        size = S_ALU[(op >> 6) & 3]
+        m, reg = (op >> 3) & 7, op & 7
+        if m == 1:                            # to An: no flags, whole reg
+            if add:
+                self.a[reg] = (self.a[reg] + data) & 0xFFFFFFFF
+            else:
+                self.a[reg] = (self.a[reg] - data) & 0xFFFFFFFF
+            return
+        ea = self.ea_resolve(size, m, reg)
+        val = self.read_ea(size, ea)
+        mask = MASK[size]
+        if add:
+            res = self._flags_add(data, val, mask)
+        else:
+            res = self._flags_sub(data, val, mask)
+        self.x = self.c
+        self.write_ea(size, ea, res)
+
+    def _op_scc(self, op):
+        cc = (op >> 8) & 0xF
+        ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)
+        self.write_ea(BYTE, ea, 0xFF if self.cond(cc) else 0)
+
+    def _op_dbcc(self, op):
+        cc = (op >> 8) & 0xF
+        r = op & 7
+        off = s16(self.fetch16())
+        if not self.cond(cc):
+            v = (self.d[r] - 1) & 0xFFFF
+            self.d[r] = (self.d[r] & 0xFFFF0000) | v
+            if v != 0xFFFF:
+                self.pc = (self.pc + off) & 0xFFFFFFFF
+
+    # ------------------------------------------------------ group 6 (Bcc)
+
+    def _op_bcc(self, op):
+        cc = (op >> 8) & 0xF
+        off = op & 0xFF
+        if off == 0:
+            off = s16(self.fetch16())
+        else:
+            off = s8(off)
+        if cc == 1:                           # BSR
+            self.push32(self.pc)
+            self.pc = (self.pc + off) & 0xFFFFFFFF
+            return
+        if self.cond(cc):
+            self.pc = (self.pc + off) & 0xFFFFFFFF
+
+    # ---------------------------------------------------------- group 7
+
+    def _op_moveq(self, op):
+        if op & 0x0100:
+            self._op_illegal(op)
+            return
+        v = s8(op & 0xFF) & 0xFFFFFFFF
+        self.d[(op >> 9) & 7] = v
+        self._flags_logic(v, 0xFFFFFFFF)
+
+    # ------------------------------------------------------------ group 8
+
+    def _cls_group8(self, op):
+        ss = (op >> 6) & 3
+        m = (op >> 3) & 7
+        dirbit = (op >> 8) & 1
+        if ss == 3:                           # DIVU / DIVS
+            return functools.partial(self._op_div, op, bool(dirbit))
+        if dirbit and ss == 0 and m in (0, 4):   # SBCD
+            return functools.partial(self._op_bcd, op, False)
+        if dirbit:
+            return functools.partial(self._op_dir, op, 'or')
+        return functools.partial(self._op_ea_dn, op, 'or')
+
+    # --------------------------------------------------------- groups 9/D
+
+    def _cls_group9D(self, op, kind):
+        ss = (op >> 6) & 3
+        m = (op >> 3) & 7
+        dirbit = (op >> 8) & 1
+        if ss == 3:                           # ADDA/SUBA (bit8: W/L)
+            return functools.partial(self._op_adda, op, kind)
+        if dirbit and m in (0, 4):            # ADDX / SUBX
+            return functools.partial(self._op_addx, op, kind == 'add')
+        if dirbit:
+            return functools.partial(self._op_dir, op, kind)
+        return functools.partial(self._op_ea_dn, op, kind)
+
+    def _op_ea_dn(self, op, kind):
+        size = S_ALU[(op >> 6) & 3]
+        dn = (op >> 9) & 7
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        if ea[0] == 'a':
+            self._op_illegal(op)
+            return
+        val = self.read_ea(size, ea)
+        reg = self.d[dn] & MASK[size]
+        mask = MASK[size]
+        if kind == 'cmp':
+            self._flags_sub(val, reg, mask)
+            return
+        if kind == 'add':
+            res = self._flags_add(val, reg, mask)
+            self.x = self.c
+        elif kind == 'sub':
+            res = self._flags_sub(val, reg, mask)
+            self.x = self.c
+        else:
+            res = {'or': val | reg, 'and': val & reg}[kind]
+            self._flags_logic(res, mask)
+        self.d[dn] = (self.d[dn] & ~mask) | res
+
+    def _op_dir(self, op, kind):
+        size = S_ALU[(op >> 6) & 3]
+        dn = (op >> 9) & 7
+        m, reg = (op >> 3) & 7, op & 7
+        if m == 1:
+            self._op_illegal(op)
+            return
+        val = self.d[dn] & MASK[size]
+        ea = self.ea_resolve(size, m, reg)
+        dst = self.read_ea(size, ea)
+        mask = MASK[size]
+        if kind == 'add':
+            res = self._flags_add(val, dst, mask)
+            self.x = self.c
+        elif kind == 'sub':
+            res = self._flags_sub(val, dst, mask)
+            self.x = self.c
+        else:
+            res = {'or': val | dst, 'and': val & dst, 'eor': val ^ dst}[kind]
+            self._flags_logic(res, mask)
+        self.write_ea(size, ea, res)
+
+    def _op_adda(self, op, kind):
+        size = LONG if op & 0x0100 else WORD
+        an = (op >> 9) & 7
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        if size == WORD:
+            val = s16(val) & 0xFFFFFFFF
+        if kind == 'add':
+            self.a[an] = (self.a[an] + val) & 0xFFFFFFFF
+        else:
+            self.a[an] = (self.a[an] - val) & 0xFFFFFFFF
+
+    def _op_addx(self, op, add):
+        size = S_1OP[(op >> 6) & 3]
+        rx, ry = (op >> 9) & 7, op & 7
+        mode = (op >> 3) & 7
+        mask = MASK[size]
+        if mode == 0:
+            dx = self.d[rx] & mask
+            dy = self.d[ry] & mask
+        else:
+            self.a[rx] = (self.a[rx] - size) & 0xFFFFFFFF
+            self.a[ry] = (self.a[ry] - size) & 0xFFFFFFFF
+            dx = self._rd(size, self.a[rx])
+            dy = self._rd(size, self.a[ry])
+        sb = (mask >> 1) + 1
+        if add:
+            raw = dx + dy + self.x
+            self.c = 1 if raw > mask else 0
+            self.v = 1 if (dx & sb) == (dy & sb) and ((raw & sb) != (dx & sb)) else 0
+        else:
+            raw = dx - dy - self.x
+            self.c = 1 if (dx & mask) < ((dy & mask) + self.x) else 0
+            self.v = 1 if (dx & sb) != (dy & sb) and ((raw & sb) != (dx & sb)) else 0
+        res = raw & mask
+        self.x = self.c
+        self.n = 1 if res & sb else 0
+        self.z = 0 if res else self.z
+        if mode == 0:
+            self.d[rx] = (self.d[rx] & ~mask) | res
+        else:
+            self._wr(size, self.a[rx], res)
+
+    def _op_bcd(self, op, add):
+        rx, ry = (op >> 9) & 7, op & 7
+        mode = (op >> 3) & 7
+        if mode == 0:
+            dx = self.d[rx] & 0xFF
+            dy = self.d[ry] & 0xFF
+        else:
+            self.a[rx] = (self.a[rx] - 1) & 0xFFFFFFFF
+            self.a[ry] = (self.a[ry] - 1) & 0xFFFFFFFF
+            dx = self.rd8(self.a[rx])
+            dy = self.rd8(self.a[ry])
+        if add:
+            lo = (dx & 0x0F) + (dy & 0x0F) + self.x
+            hi = (dx >> 4) + (dy >> 4)
+            if lo > 9:
+                lo -= 10
+                hi += 1
+            if hi > 9:
+                hi -= 10
+                self.c = self.x = 1
+            else:
+                self.c = self.x = 0
+        else:
+            lo = (dx & 0x0F) - (dy & 0x0F) - self.x
+            hi = (dx >> 4) - (dy >> 4)
+            if lo < 0:
+                lo += 10
+                hi -= 1
+            if hi < 0:
+                hi += 10
+                self.c = self.x = 1
+            else:
+                self.c = self.x = 0
+        res = ((hi & 0x0F) << 4) | (lo & 0x0F)
+        self.z = 0 if res else self.z
+        self.n = 1 if res & 0x80 else 0
+        self.v = 0
+        if mode == 0:
+            self.d[rx] = (self.d[rx] & 0xFFFFFF00) | res
+        else:
+            self.wr8(self.a[rx], res)
+
+    def _op_cmpm(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        rx, ry = (op >> 9) & 7, op & 7
+        ax, ay = self.a[rx], self.a[ry]
+        self.a[rx] = (ax + size) & 0xFFFFFFFF
+        self.a[ry] = (ay + size) & 0xFFFFFFFF
+        vx = self._rd(size, ax)
+        vy = self._rd(size, ay)
+        self._flags_sub(vx, vy, MASK[size])
+
+    def _op_div(self, op, signed):
+        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+        src = self.read_ea(WORD, ea)
+        dn = (op >> 9) & 7
+        if src == 0:
+            self.exception(V_ZERODIV, pushed_pc=self.pc - 2)
+            return
+        dst = self.d[dn]
+        if signed:
+            num, den = s32(dst), s16(src)
+            q = abs(num) // abs(den)
+            if (num < 0) != (den < 0):
+                q = -q
+            r = num - q * den
+            if q > 0x7FFF or q < -0x8000:
+                self.v = 1
+                return
+            self.d[dn] = ((r & 0xFFFF) << 16) | (q & 0xFFFF)
+            self.z = 1 if q == 0 else 0
+            self.n = 1 if q & 0x8000 else 0
+        else:
+            q, r = divmod(dst & 0xFFFFFFFF, src)
+            if q > 0xFFFF:
+                self.v = 1
+                return
+            self.d[dn] = ((r & 0xFFFF) << 16) | (q & 0xFFFF)
+            self.z = 1 if q == 0 else 0
+            self.n = 1 if q & 0x8000 else 0
+        self.c = self.v = 0
+
+    # ------------------------------------------------------------ group B
+
+    def _cls_groupB(self, op):
+        ss = (op >> 6) & 3
+        m = (op >> 3) & 7
+        dirbit = (op >> 8) & 1
+        if ss == 3:                            # CMPA
+            return functools.partial(self._op_cmpa, op)
+        if not dirbit:                         # CMP <ea>,Dn
+            return functools.partial(self._op_ea_dn, op, 'cmp')
+        if m == 1:                             # CMPM
+            return functools.partial(self._op_cmpm, op)
+        return functools.partial(self._op_dir, op, 'eor')   # EOR Dn,<ea>
+
+    def _op_cmpa(self, op):
+        size = LONG if op & 0x0100 else WORD
+        an = (op >> 9) & 7
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        if size == WORD:
+            val = s16(val) & 0xFFFFFFFF
+        self._flags_sub(val, self.a[an] & 0xFFFFFFFF, 0xFFFFFFFF)
+
+    # ------------------------------------------------------------ group C
+
+    def _cls_groupC(self, op):
+        ss = (op >> 6) & 3
+        m = (op >> 3) & 7
+        dirbit = (op >> 8) & 1
+        if ss == 3 and not dirbit:             # MULU
+            return functools.partial(self._op_mul, op, False)
+        if ss == 3 and dirbit:                 # MULS
+            return functools.partial(self._op_mul, op, True)
+        if dirbit and ss == 0 and m in (0, 4):  # ABCD
+            return functools.partial(self._op_bcd, op, True)
+        if (op & 0xF1F8) == 0xC140:
+            return functools.partial(self._op_exg, op, 'dd')
+        if (op & 0xF1F8) == 0xC148:
+            return functools.partial(self._op_exg, op, 'aa')
+        if (op & 0xF1F8) == 0xC188:
+            return functools.partial(self._op_exg, op, 'da')
+        if dirbit:
+            return functools.partial(self._op_dir, op, 'and')
+        return functools.partial(self._op_ea_dn, op, 'and')
+
+    def _op_mul(self, op, signed):
+        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+        src = self.read_ea(WORD, ea)
+        dn = (op >> 9) & 7
+        dst = self.d[dn] & 0xFFFF
+        res = (s16(src) * s16(dst)) if signed else (src * dst)
+        self.d[dn] = res & 0xFFFFFFFF
+        self.z = 1 if res == 0 else 0
+        self.n = 1 if res & 0x80000000 else 0
+        self.c = self.v = 0
+
+    def _op_exg(self, op, which):
+        rx, ry = (op >> 9) & 7, op & 7
+        if which == 'dd':
+            self.d[rx], self.d[ry] = self.d[ry], self.d[rx]
+        elif which == 'aa':
+            self.a[rx], self.a[ry] = self.a[ry], self.a[rx]
+        else:
+            self.d[rx], self.a[ry] = self.a[ry], self.d[rx]
+
+    # ---------------------------------------------------------- group E
+
+    _MEMSHIFT = {0: 'ASR', 1: 'ASL', 2: 'LSR', 3: 'LSL',
+                 4: 'ROXR', 5: 'ROXL', 6: 'ROR', 7: 'ROL'}
+
+    def _op_shift(self, op):
+        if (op >> 6) & 3 == 3:                 # memory form (word, count 1)
+            name = self._MEMSHIFT[(op >> 8) & 7]
+            ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+            val = self.read_ea(WORD, ea)
+            self.write_ea(WORD, ea, self._shift_do(name, val, 1, WORD))
+            return
+        size = S_1OP[(op >> 6) & 3]
+        left = op & 0x0100
+        rotx = op & 0x0010
+        logical = op & 0x0008
+        if left:
+            name = 'LSL' if logical else 'ASL'
+            if rotx:
+                name = 'ROL' if logical else 'ROXL'
+        else:
+            name = 'LSR' if logical else 'ASR'
+            if rotx:
+                name = 'ROR' if logical else 'ROXR'
+        if op & 0x0020:                        # count in register
+            count = self.d[(op >> 9) & 7] & 0x3F
+        else:
+            count = ((op >> 9) & 7) or 8
+        r = op & 7
+        val = self.d[r] & MASK[size]
+        self.d[r] = (self.d[r] & ~MASK[size]) | self._shift_do(name, val, count, size)
+
+    def _shift_do(self, name, val, count, size):
+        mask = MASK[size]
+        width = mask.bit_length() - 1         # 7 / 15 / 31
+        w = width + 1                         # 8 / 16 / 32
+        if count == 0:
+            self._flags_logic(val, mask)
+            return val
+        sb = 1 << width
+        if name == 'ASL':
+            res = val << count
+            self.c = 1 if res & sb else 0
+            self.x = self.c
+            res &= mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'ASR':
+            sv = s8(val) if size == BYTE else (s16(val) if size == WORD else s32(val))
+            self.c = (sv >> (count - 1)) & 1
+            self.x = self.c
+            res = (sv >> count) & mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'LSL':
+            res = val << count
+            self.c = 1 if res & sb else 0
+            self.x = self.c
+            res &= mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'LSR':
+            self.c = (val >> (count - 1)) & 1
+            self.x = self.c
+            res = (val >> count) & mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'ROXL':
+            v = (val & mask) | (self.x << w)
+            sh = count % (w + 1)
+            if sh:
+                v = ((v << sh) | (v >> (w + 1 - sh))) & ((1 << (w + 1)) - 1)
+            self.x = self.c = (v >> w) & 1
+            res = v & mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'ROXR':
+            v = (val & mask) | (self.x << w)
+            sh = count % (w + 1)
+            if sh:
+                v = ((v >> sh) | (v << (w + 1 - sh))) & ((1 << (w + 1)) - 1)
+            self.x = self.c = v & 1
+            res = (v >> 1) & mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'ROL':
+            sh = count % w
+            res = (((val << sh) | (val >> (w - sh))) & mask) if sh else val
+            self.c = (res >> width) & 1
+            self.x = self.c
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        # ROR
+        sh = count % w
+        res = (((val >> sh) | (val << (w - sh))) & mask) if sh else val
+        self.c = res & 1
+        self.x = self.c
+        self.v = 0
+        self._setnz(res, mask)
+        return res
+
+    # --------------------------------------------------- line-A/F, traps
+
+    def _op_lineA(self, op):
+        self.exception(V_LINEA, pushed_pc=self.pc - 2)
+
+    def _op_lineF(self, op):
+        self.exception(V_LINEF, pushed_pc=self.pc - 2)
+
+    def trap(self, n):
+        self.exception(V_TRAP0 + (n & 0xF))
