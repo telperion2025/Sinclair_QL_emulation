@@ -36,6 +36,8 @@ class ZX8302:
 
     def __init__(self):
         self.rtc = 0x00010000              # arbitrary power-on value [S]
+        self._rtc_set = None               # staged halves of an RTC-set write
+        self.rx_byte = 0                   # byte staged by the IPC over the link
         self.irq_pending = 0x00
         self.irq_mask = MASK_FRAME | MASK_TRANSMIT | MASK_EXTERNAL
         self.status = 0x00
@@ -54,12 +56,12 @@ class ZX8302:
         if off <= 0x03:                       # RTC 32-bit BE counter read
             return (self.rtc >> (8 * (3 - off))) & 0xFF
         if off == 0x20:                      # status
-            st = self.status & 0x0F
-            st |= 0x30 if False else 0      # SER lines [S][TBD]
+            st = self.status & 0x0F          # net/TX/RX/GAP lines we track
+            # b4 SER1 DTR, b5 SER2 CTS: [TBD] wire to a serial port model
             if self.ipc is not None and self.ipc.comdata:
-                st |= 0x80
+                st |= 0x80                   # COMDATA from the IPC
             if self.ipc is not None and self.ipc.busy:
-                st |= 0x40
+                st |= 0x40                   # IPC busy
             if self.mdv_gap:
                 st |= 0x08
             return st
@@ -78,10 +80,14 @@ class ZX8302:
 
     def write_reg(self, off, val):
         if off in (0x00, 0x01):
-            # RTC set: half-words, latched on high write (stub) [TBD]
-            if off == 0x01:
-                self.rtc = (self.rtc & 0xFFFF00) | (val << 8) | \
-                    (self.rtc & 0xFF)
+            # RTC set. [TBD] MAME semantics: a 16-bit write to 0x18000 sets
+            # the counter's low half and a write to 0x18001 latches it into
+            # the running counter. Until the conformance ROM run confirms
+            # the exact handshake, keep the raw halves and document it.
+            if off == 0x00:
+                self._rtc_set = ((self._rtc_set or 0) & 0xFF00) | val
+            else:
+                self._rtc_set = ((self._rtc_set or 0) & 0x00FF) | (val << 8)
             return
         if off == 0x02:                      # transmit control
             self.baud_code = val & 0x07
@@ -123,7 +129,14 @@ class ZX8302:
         self.raise_irq(INT_FRAME)
 
     def tx_byte(self, val):
-        # Functional stub: TX buffer full until consumed. [S]
+        """Write to 0x18022 (transmit data): functionally complete stub.
+
+        Real chip: the byte loads into the shifter, status b1 (TX full)
+        sets until the serial stream drains, and the transmit interrupt
+        fires per the mask. This stub consumes instantly and still raises
+        the interrupt so QDOS's driver paths are exercised. The physical
+        serial bitrate comes from baud_code (19200 >> code). [S]
+        """
         self.status |= 0x02
         self.raise_irq(INT_TRANSMIT)
         if self.tx_sink is not None:

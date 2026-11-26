@@ -54,7 +54,15 @@ class QLMachine:
         self.cpu.pending_ipl = active
 
     def run_frame(self):
-        """Run one 50Hz frame of CPU cycles, then fire the frame IRQ."""
+        """Run one 50Hz frame of CPU cycles, then fire the frame IRQ.
+
+        The frame interrupt is raised AFTER the budget is spent, matching
+        the VSYNC-at-frame-end model; the CPU services it on the first
+        step of the next frame (step() polls pending_ipl before every
+        instruction). The chunked inner loop (1000 cycles at a time) is
+        the hook point for the tracer and lets _update_ipl latch newly
+        asserted device IRQs without a per-instruction callback cost.
+        """
         budget = int(CYCLES_PER_FRAME * self.contention)
         self._update_ipl()
         target = self.cpu.cycles + budget

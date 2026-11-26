@@ -24,6 +24,35 @@ PALETTE = [
 ]
 
 
+def _build_mode4_lut():
+    """Byte -> 12 bytes of RGB: the 4 2bpp pixels, MSB pair first.
+
+    Precomputing the expansion table means a whole 128-byte screen row
+    converts with a single join over the table instead of a per-pixel
+    Python loop (~131k iterations per MODE 4 frame otherwise).
+    """
+    lut = []
+    for b in range(256):
+        chunk = b''
+        for i in range(4):
+            c = (b >> (6 - 2 * i)) & 3
+            chunk += bytes(PALETTE[c])
+        lut.append(chunk)
+    return lut
+
+
+def _build_mode8_lut():
+    """Byte -> 6 bytes of RGB: high nibble pixel then low nibble pixel."""
+    lut = []
+    for b in range(256):
+        lut.append(bytes(PALETTE[(b >> 4) & 7]) + bytes(PALETTE[b & 7]))
+    return lut
+
+
+_MODE4_LUT = _build_mode4_lut()
+_MODE8_LUT = _build_mode8_lut()
+
+
 class ZX8301:
     def __init__(self, ram):
         """ram: the 128KB RAM bytearray the shifter fetches from."""
@@ -51,37 +80,25 @@ class ZX8301:
 
     # ------------------------------------------------------------ render
     def render(self):
-        """Return (width, height, bytesRGB) framebuffer of the current mode."""
+        """Return (width, height, bytesRGB) of the current mode.
+
+        Uses per-byte LUT expansion: one source byte covers 4 pixels in
+        MODE 4 or 2 in MODE 8, so the inner loop runs over 128 bytes/row
+        instead of 512 or 256 pixels.
+        """
         if not self.display_on:
             return MODE4_W, MODE4_H, bytes(MODE4_W * MODE4_H * 3)
         base = self.base - 0x20000         # offset into ram
         if self.mode8:
-            w, h = MODE8_W, MODE8_H
-            fb = bytearray(w * h * 3)
-            for y in range(h):
-                row = self.ram[base + y * ROW_BYTES:
-                               base + (y + 1) * ROW_BYTES]
-                o = y * w * 3
-                for x in range(w):
-                    byte = row[x >> 1]
-                    if x & 1:
-                        c = byte & 0x0F
-                    else:
-                        c = byte >> 4
-                    rgb = PALETTE[c & 7]
-                    fb[o:o + 3] = bytes(rgb)
-                    o += 3
-            return w, h, bytes(fb)
-        w, h = MODE4_W, MODE4_H
+            w, h, lut = MODE8_W, MODE8_H, _MODE8_LUT
+            row_bytes = ROW_BYTES
+        else:
+            w, h, lut = MODE4_W, MODE4_H, _MODE4_LUT
+            row_bytes = ROW_BYTES
         fb = bytearray(w * h * 3)
+        row_rgb = w * 3                    # RGB bytes produced per screen row
         for y in range(h):
-            row = self.ram[base + y * ROW_BYTES:
-                           base + (y + 1) * ROW_BYTES]
-            o = y * w * 3
-            for x in range(w):
-                byte = row[x >> 2]
-                c = (byte >> (6 - 2 * (x & 3))) & 3
-                rgb = PALETTE[c]
-                fb[o:o + 3] = bytes(rgb)
-                o += 3
+            row = self.ram[base + y * row_bytes:base + (y + 1) * row_bytes]
+            # Expand one shifter row into the framebuffer slice for it.
+            fb[y * row_rgb:(y + 1) * row_rgb] = b''.join([lut[b] for b in row])
         return w, h, bytes(fb)

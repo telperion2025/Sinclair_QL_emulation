@@ -22,7 +22,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     try:
-        data, md5 = load_rom(args.rom)
+        data, _ = load_rom(args.rom)      # md5 checked against KNOWN_ROMS later
     except OSError as e:
         print('cannot read ROM: %s' % e, file=sys.stderr)
         return 2

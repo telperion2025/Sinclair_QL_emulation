@@ -330,7 +330,35 @@ class TestException(unittest.TestCase):
         cpu.bus.mem[26 * 4:26 * 4 + 4] = bytes([0, 0, 0x30, 0x00])
         cpu.step()
         self.assertEqual(cpu.pc, 0x3000)
-        self.assertEqual(cpu.sr >> 8 & 7, 0)   # mask set? (SR unchanged here)
+        self.assertEqual((cpu.sr >> 8) & 7, 2)  # mask raised to IRQ level
+
+    def test_stop_wakes_on_interrupt(self):
+        # Regression: STOP must wake when a level above the SR mask arrives.
+        cpu, _ = make_cpu([0x4E72, 0x0000, 0x4E71], vectors={26: 0x3000})
+        cpu.step()
+        self.assertTrue(cpu.stopped)
+        cpu.pending_ipl = 2
+        cpu.ipl_mask = 0
+        cpu.step()
+        self.assertFalse(cpu.stopped)
+        self.assertEqual(cpu.pc, 0x3000)
+
+    def test_link_negative_displacement(self):
+        # Regression: LINK used to ignore its extension word (always -4)
+        # and apply the wrong sign.
+        cpu, _ = make_cpu([0x4E50, 0xFFF8])     # link a0,#-8
+        cpu.a[0] = 0x5000
+        sp0 = cpu.a[7]
+        cpu.step()
+        self.assertEqual(cpu.a[0], sp0 - 4)     # a0 = sp after pushing old a0
+        self.assertEqual(cpu.a[7], sp0 - 12)   # sp - 4 (push) - 8 (frame)
+
+    def test_a7_byte_postinc_steps_two(self):
+        # Regression: (a7)+ on byte size must keep SP word-aligned.
+        cpu, _ = make_cpu([0x101F])             # move.b (a7)+,d0
+        cpu.a[7] = 0x80000
+        cpu.step()
+        self.assertEqual(cpu.a[7], 0x80002)
 
     def test_address_error(self):
         from ql.m68k.core import AddressError

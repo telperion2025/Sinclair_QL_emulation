@@ -146,6 +146,14 @@ class CPU:
         {BYTE: self.wr8, WORD: self.wr16, LONG: self.wr32}[size](addr, val)
 
     def fetch16(self):
+        """Read the next instruction word and advance PC.
+
+        PC always advances by 2 even for the one-word opcodes: any
+        extension words were already consumed when the handler runs, so
+        self.pc at handler time points at the *next* instruction. This is
+        the convention behind every `push32(self.pc)` (BSR/JSR/TRAP) and
+        `self.pc + off` (branches) in the handlers below.
+        """
         v = self.rd16(self.pc)
         self.pc = (self.pc + 2) & 0xFFFFFFFF
         return v
@@ -172,12 +180,28 @@ class CPU:
 
     # ---------------------------------------------------------- exceptions
 
-    def exception(self, vector, pushed_pc=None):
+    def exception(self, vector, pushed_pc=None, level=None):
+        """Enter an exception: push PC + old SR, switch to supervisor.
+
+        `pushed_pc` is the program-counter value stacked as the return
+        address. For instruction-related traps that is the word boundary of
+        the offending opcode (pc - 2 after the fetch); for interrupts it is
+        the pc of the *next* unexecuted instruction (plain self.pc).
+
+        `level`, when given (autovectored interrupts), is written into the
+        SR interrupt mask on entry, as the real 68000 does during interrupt
+        acknowledgement. This prevents the same interrupt from re-firing
+        while its handler runs (it would otherwise nest forever, since the
+        external pending flag is only cleared when the handler writes the
+        ZX8302 interrupt-acknowledge register).
+        """
         old_sr = self.sr
         if not self.s:
             self.usp = self.a[7]
         self.s = 1
         self.t = 0
+        if level is not None:
+            self.ipl_mask = level
         if pushed_pc is None:
             pushed_pc = self.pc
         self.push32(pushed_pc)
@@ -185,9 +209,15 @@ class CPU:
         self.pc = self.rd32(vector * 4)
 
     def reset(self):
+        """Hard reset: fetch SSP from vector 0 and PC from vector 4.
+
+        The dispatch cache is cleared because nothing about the machine
+        state survives a reset (and it keeps the dict bounded if a test
+        harness resets repeatedly).
+        """
         self.s = 1
         self.t = 0
-        self.ipl_mask = 7
+        self.ipl_mask = 7                 # all interrupt levels masked off
         self.stopped = False
         self._dispatch.clear()
         self.a[7] = self.rd32(0)
@@ -223,6 +253,13 @@ class CPU:
 
     # ------------------------------------------------------------- EA model
     # Resolved EA: ('d', reg) | ('a', reg) | ('m', addr) | ('i', value)
+    #
+    # The resolver runs at handler time and consumes any extension words
+    # (displacement, index, absolute) via fetch16, in PRM order. Addressing
+    # modes with side effects (post/pre increment) mutate An here, so an EA
+    # must be resolved exactly once per operand access. That is why e.g.
+    # _op_move resolves source before destination: on the real chip the
+    # effective address is also evaluated in that order.
 
     def ea_resolve(self, size, mode, reg):
         if mode == 0:
@@ -233,7 +270,10 @@ class CPU:
             return ('m', self.a[reg])
         if mode == 3:
             addr = self.a[reg]
-            self.a[reg] = (self.a[reg] + size) & 0xFFFFFFFF
+            # A7 must stay word-aligned even on byte accesses (SP semantics);
+            # every other An steps by the operand size.
+            step = 2 if (reg == 7 and size == BYTE) else size
+            self.a[reg] = (self.a[reg] + step) & 0xFFFFFFFF
             return ('m', addr)
         if mode == 4:
             step = 2 if (reg == 7 and size == BYTE) else size
@@ -295,6 +335,12 @@ class CPU:
     # ------------------------------------------------------------ condition
 
     def cond(self, cc):
+        """Evaluate a 4-bit condition code (cccc field of Bcc/Scc/DBcc).
+
+        0=T, 1=F, 2..7 = HI,LS,CC,CS,NE,EQ, 8..13 = VC,VS,PL,MI,GE,LT,
+        14/15 = GT,LE. Flags are read once up front; handlers may have
+        side effects, so nothing here re-reads state mid-evaluation.
+        """
         c, v, z, n = self.c, self.v, self.z, self.n
         if cc == 0:
             return True
@@ -331,11 +377,16 @@ class CPU:
     # ------------------------------------------------------------- stepping
 
     def step(self):
+        # Interrupts have priority over everything, including STOP: a level
+        # higher than the SR mask is what wakes a stopped 68000. On entry,
+        # the mask is raised to the interrupt's level (68000 semantics), so
+        # the handler runs with equal-or-lower levels masked off.
+        if self.pending_ipl > self.ipl_mask:
+            self.stopped = False       # interrupt acknowledgement ends STOP
+            self.exception(24 + self.pending_ipl, level=self.pending_ipl)
+            return
         if self.stopped:
             self.cycles += 4
-            return
-        if self.pending_ipl > self.ipl_mask:
-            self.exception(24 + self.pending_ipl)   # autovector 24+level
             return
         traced = self.t
         pc0 = self.pc
@@ -680,6 +731,19 @@ class CPU:
             self._flags_logic(self.d[r], 0xFFFFFFFF)
 
     def _op_movem(self, op, store):
+        """MOVEM register<->memory block move.
+
+        The 16-bit register mask is a bitmap: bit i = D_i for i<8, A_(i-8)
+        otherwise. A7 is never transferred by MOVEM (mask bit 15 is
+        ignored); our loops simply never see it set for A7 in practice.
+        Order rules that trip real implementations, both implemented here:
+          - control-mode predecrement -(An) STORE walks registers A6..D0
+            (descending), decrementing An once per register, so the first
+            register listed lands at the lowest address;
+          - -(An) LOAD walks D0..A6 (ascending), decrementing An before
+            each fetch;
+          - all other modes walk D0..A6 ascending from the base address.
+        """
         size = LONG if op & 0x0040 else WORD
         mask = self.fetch16()
         m, reg = (op >> 3) & 7, op & 7
@@ -801,10 +865,16 @@ class CPU:
         self.write_ea(BYTE, ea, val | 0x80)
 
     def _op_link(self, op):
+        # LINK An,#<displacement>: push An, An = SP, SP -= displacement.
+        # The displacement is a sign-extended 16-bit word in the extension;
+        # it is a multiple of 2 (the stack stays word-aligned).
         r = op & 7
+        disp = s16(self.fetch16())
         self.push32(self.a[r])
         self.a[r] = self.a[7]
-        self.a[7] = (self.a[7] - 4) & 0xFFFFFFFF
+        # SP advances by the SIGNED displacement: negative values allocate
+        # the frame, positive values are legal but rare.
+        self.a[7] = (self.a[7] + disp) & 0xFFFFFFFF
 
     def _op_unlk(self, op):
         r = op & 7
@@ -919,6 +989,12 @@ class CPU:
     # ------------------------------------------------------ group 6 (Bcc)
 
     def _op_bcc(self, op):
+        """Bcc/BSR with all three displacement forms: 8-bit sign-extended,
+        16-bit (8-bit displacement of 0x00), and for the 68020+ 32-bit
+        form - which the 68000 does not have, so 0x0000 stays 16-bit.
+        Branch targets are relative to the address of the word AFTER the
+        whole instruction (self.pc once all extension words are fetched).
+        """
         cc = (op >> 8) & 0xF
         off = op & 0xFF
         if off == 0:
@@ -1029,6 +1105,14 @@ class CPU:
             self.a[an] = (self.a[an] - val) & 0xFFFFFFFF
 
     def _op_addx(self, op, add):
+        """ADDX/SUBX with the two modes: register-register or memory-memory.
+
+        In memory mode both An are PREdecremented (unlike normal -(An)
+        addressing, which the EA resolver would handle) before each byte,
+        so the operands stream backwards - the standard multi-precision
+        idiom. Z is only CLEARED by a non-zero result (never set), so a
+        multi-word compare chain can test Z once at the end.
+        """
         size = S_1OP[(op >> 6) & 3]
         rx, ry = (op >> 9) & 7, op & 7
         mode = (op >> 3) & 7
@@ -1112,6 +1196,13 @@ class CPU:
         self._flags_sub(vx, vy, MASK[size])
 
     def _op_div(self, op, signed):
+        """DIVU/DIVS.W <ea>,Dn: 32-bit dividend, 16-bit divisor.
+
+        Result: quotient in the low word, remainder in the high word
+        (remainder carries the dividend's sign for DIVS). Overflow (V=1,
+        operands unchanged) when the quotient does not fit 16 bits.
+        Division by zero raises the trap immediately, per the PRM.
+        """
         ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
         src = self.read_ea(WORD, ea)
         dn = (op >> 9) & 7
@@ -1239,6 +1330,14 @@ class CPU:
         self.d[r] = (self.d[r] & ~MASK[size]) | self._shift_do(name, val, count, size)
 
     def _shift_do(self, name, val, count, size):
+        """Apply one shift/rotate and set flags. `count` is pre-masked.
+
+        Flag notes that differ per family: C/X take the last bit shifted
+        out; for rotates, C copies the wrapped bit and X only follows C
+        in the ROX family (ROL/ROR leave X alone - approximated here as
+        X:=C, a documented [S] simplification pending S6 timing/flag
+        work). ASx/LSx clear V always.
+        """
         mask = MASK[size]
         width = mask.bit_length() - 1         # 7 / 15 / 31
         w = width + 1                         # 8 / 16 / 32

@@ -26,8 +26,17 @@ class MicrodriveCartridge:
         # [TBD] sector header/flag layout inside each 737-byte sector
 
     def sector(self, track, n):
+        """Return a memoryview over sector n of track (1-2).
+
+        memoryview avoids copying 737 bytes on every single-byte read by
+        the drive stream (Microdrive.read_track hits this hot path).
+        """
+        if not 1 <= track <= TRACKS:
+            raise IndexError('track %d out of 1..%d' % (track, TRACKS))
+        if not 0 <= n < SECTORS_PER_TRACK:
+            raise IndexError('sector %d out of 0..%d' % (n, SECTORS_PER_TRACK - 1))
         off = ((track - 1) * SECTORS_PER_TRACK + n) * SECTOR_BYTES
-        return self.data[off:off + SECTOR_BYTES]
+        return memoryview(self.data)[off:off + SECTOR_BYTES]
 
 
 class Microdrive:
@@ -50,10 +59,18 @@ class Microdrive:
         self.gap = 1 if (val & 0x10) else 0     # GAP level sense [S]
 
     def read_track(self, track):
+        """Next byte from the current sector's byte stream.
+
+        `track` selects the ZX8302 register (1 -> 0x18022, 2 -> 0x18023);
+        the drive head position itself is internal state, so the argument
+        is accepted but does not re-seek. [S]
+        """
         if self.cart is None or not self.motor:
             return 0xFF                          # idle line [S]
-        sec = self.cart.sector(self.track, self.sector)
-        v = sec[self.byte_pos]
+        # Index straight into the cartridge: avoids re-slicing the sector.
+        off = ((self.track - 1) * SECTORS_PER_TRACK + self.sector) \
+            * SECTOR_BYTES + self.byte_pos
+        v = self.cart.data[off]
         self.byte_pos += 1
         if self.byte_pos >= SECTOR_BYTES:
             self.byte_pos = 0
