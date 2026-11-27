@@ -65,6 +65,17 @@ def s32(v):
     return v - 0x100000000 if v & 0x80000000 else v
 
 
+def bitrev16(v):
+    """Reverse the 16 bits of v. [C] The predecrement MOVEM register mask
+    is bit-reversed: movem.l d0-a6,-(sp) assembles to 48E7 FFFE and the
+    matching pop is 4CDF 7FFF."""
+    r = 0
+    for _ in range(16):
+        r = (r << 1) | (v & 1)
+        v >>= 1
+    return r
+
+
 class CPU:
     """One 68008. bus must provide read8(addr)/write8(addr, val)."""
 
@@ -607,7 +618,15 @@ class CPU:
                     val = s16(val) & 0xFFFFFFFF
                 self.a[dr_] = val & 0xFFFFFFFF
                 return
-            if dm == 7 and dr_ == 1:
+            if dm == 7 and dr_ in (2, 3, 4):
+                # Destination mode 7 subcases [C]: absolute .W (reg 0) and
+                # absolute .L (reg 1) are legal MOVE destinations; the
+                # PC-relative forms (reg 2, 3) and immediate (reg 4) are
+                # not. ROM evidence: Minerva ss_int2's interrupt exit is
+                # 13C7 0001 8021 = move.b d7,($18021).L, the ZX8302
+                # acknowledge write - treating abs.L as illegal sent every
+                # frame interrupt into the ROM's illegal-instruction
+                # redirect and nested until the stack overflowed.
                 self._op_illegal(op)
                 return
             dst = self.ea_resolve(size, dm, dr_)
@@ -789,10 +808,20 @@ class CPU:
             if m == 3:
                 self._op_illegal(op)
                 return
-            if m == 4:                        # -(An): reverse order, dec per reg
+            if m == 4:                        # -(An): reversed mask, desc order
+                # [C] The -(An) register mask is BIT-REVERSED (bit 15 = D0
+                # ... bit 0 = A7) and registers transfer in DESCENDING order
+                # (A7..D0), decrementing An before each transfer. ROM
+                # evidence: Minerva mt_trap entry is 48E7 0106 =
+                # movem.l d7/a5-a6,-(sp) (0106 is the bit-reversal of 6080)
+                # and its exit pops 4CDF 6080 = movem.l (sp)+,d7/a5-a6.
+                # Decoding 0106 with the normal layout pushed D1/D2/A0,
+                # so the exit loaded A5 with a stale D2 (RAM-test pattern
+                # 0x4C024C02) and the boot died in ss_init's A5 arithmetic.
+                rm = bitrev16(mask)
                 addr = self.a[reg]
                 for i in range(15, -1, -1):
-                    if mask & (1 << i):
+                    if rm & (1 << i):
                         v = self.a[i - 8] if i >= 8 else self.d[i]
                         addr = (addr - size) & 0xFFFFFFFF
                         if size == WORD:
@@ -823,22 +852,20 @@ class CPU:
                 # to garbage.
                 self.a[reg] = addr & 0xFFFFFFFF
         else:
-            if m == 4:                        # -(An): reverse order
-                regs = []
+            if m == 4:                        # -(An): reversed mask, desc order
+                rm = bitrev16(mask)
                 addr = self.a[reg]
-                for i in range(16):
-                    if mask & (1 << i):
+                for i in range(15, -1, -1):
+                    if rm & (1 << i):
                         addr = (addr - size) & 0xFFFFFFFF
                         if size == WORD:
                             v = s16(self.rd16(addr))
                         else:
                             v = self.rd32(addr)
-                        regs.append((i, v))
-                for i, v in regs:
-                    if i >= 8:
-                        self.a[i - 8] = v & 0xFFFFFFFF
-                    else:
-                        self.d[i] = v & 0xFFFFFFFF
+                        if i >= 8:
+                            self.a[i - 8] = v & 0xFFFFFFFF
+                        else:
+                            self.d[i] = v & 0xFFFFFFFF
                 self.a[reg] = addr
             else:
                 ea = self.ea_resolve(size, m, reg)

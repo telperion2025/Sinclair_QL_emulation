@@ -405,7 +405,7 @@ class TestMisc(unittest.TestCase):
         self.assertEqual((cpu.a[0], cpu.a[1]), (6, 5))
 
     def test_movem(self):
-        cpu, bus = make_cpu([0x48E7, 0x7FFF])  # movem.l d0-d7/a0-a6,-(sp)
+        cpu, bus = make_cpu([0x48E7, 0xFFFE])  # movem.l d0-d7/a0-a6,-(sp)
         vals = list(range(15))
         for i in range(8):
             cpu.d[i] = vals[i]
@@ -428,6 +428,90 @@ class TestMisc(unittest.TestCase):
             self.assertEqual(cpu.d[i], vals[i], f'D{i}')
         for i in range(7):
             self.assertEqual(cpu.a[i], vals[8 + i], f'A{i}')
+
+    def test_movem_predecrement_mask_reversed(self):
+        # [C] ROM evidence, Minerva mt_trap: entry pushes 48E7 0106
+        # (= movem.l d7/a5-a6,-(sp), mask bit-reversed), exit pops
+        # 4CDF 6080 (= movem.l (sp)+,d7/a5-a6). Decoding 0106 with the
+        # normal layout pushed D1/D2/A0 instead and the exit loaded A5
+        # with stale D2 (the RAM-test pattern 0x4C024C02).
+        cpu, bus = make_cpu([0x48E7, 0x0106])   # movem.l d7/a5-a6,-(sp)
+        cpu.d[7] = 0x11111111
+        cpu.a[5] = 0x00040000
+        cpu.a[6] = 0x0002846E
+        sp0 = cpu.a[7]
+        cpu.step()
+        self.assertEqual(cpu.a[7], sp0 - 12)
+        def rd32(a):
+            return (bus.read8(a) << 24) | (bus.read8(a + 1) << 16) | \
+                   (bus.read8(a + 2) << 8) | bus.read8(a + 3)
+        self.assertEqual(rd32(sp0 - 12), 0x11111111)  # D7 lowest
+        self.assertEqual(rd32(sp0 - 8), 0x00040000)   # A5
+        self.assertEqual(rd32(sp0 - 4), 0x0002846E)   # A6 highest
+        # pop with the matching 4CDF 6080
+        bus.mem[cpu.pc] = 0x4C
+        bus.mem[cpu.pc + 1] = 0xDF
+        bus.mem[cpu.pc + 2] = 0x60
+        bus.mem[cpu.pc + 3] = 0x80
+        cpu.d[7] = cpu.a[5] = cpu.a[6] = 0
+        cpu.step()
+        self.assertEqual(cpu.d[7], 0x11111111)
+        self.assertEqual(cpu.a[5], 0x00040000)
+        self.assertEqual(cpu.a[6], 0x0002846E)
+        self.assertEqual(cpu.a[7], sp0)
+
+    def test_movem_predecrement_load_reversed(self):
+        # -(An) LOAD also uses the reversed mask: 4CE0 0106 with A0
+        # pointing past the block restores A6/A5/D7 from high to low.
+        cpu, bus = make_cpu([0x4CE0, 0x0106])   # movem.l -(a0),d7/a5/a6
+        base = 0x20000
+        def wr32(a, v):
+            bus.mem[a] = (v >> 24) & 0xFF
+            bus.mem[a + 1] = (v >> 16) & 0xFF
+            bus.mem[a + 2] = (v >> 8) & 0xFF
+            bus.mem[a + 3] = v & 0xFF
+        wr32(base, 0x11111111)                # D7, lowest
+        wr32(base + 4, 0x00040000)            # A5
+        wr32(base + 8, 0x0002846E)            # A6, highest
+        cpu.a[0] = base + 12                   # one past the block
+        cpu.step()
+        self.assertEqual(cpu.d[7], 0x11111111)
+        self.assertEqual(cpu.a[5], 0x00040000)
+        self.assertEqual(cpu.a[6], 0x0002846E)
+        self.assertEqual(cpu.a[0], base)
+
+    def test_move_to_absolute_long(self):
+        # [C] ROM evidence: Minerva ss_int2 interrupt exit, 13C7 0001 8021
+        # = move.b d7,($18021).L (ZX8302 acknowledge). Absolute .L is a
+        # legal MOVE destination; only PC-relative and immediate are not.
+        cpu, bus = make_cpu([0x13C7, 0x0001, 0x8021, 0x4E71], org=0x20000)
+        cpu.d[7] = 0x10
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x20006)
+        self.assertEqual(bus.mem[0x18021], 0x10)
+        # and the .W form, also a legal destination (positive 16-bit ext)
+        cpu, bus = make_cpu([0x11C7, 0x2000, 0x4E71], org=0x20000)
+        cpu.d[7] = 0x20
+        cpu.step()
+        self.assertEqual(bus.mem[0x2000], 0x20)
+        # sign-extended negative absolute.W also lands correctly
+        cpu, bus = make_cpu([0x11C7, 0x8021, 0x4E71], org=0x20000)
+        cpu.d[7] = 0x21
+        cpu.step()
+        self.assertEqual(bus.mem[0xF8021], 0x21)
+
+    def test_move_to_immediate_is_illegal(self):
+        # reg 4 = immediate as destination: illegal, raises vector 4.
+        # opcode 19C7 = move.b d7,(#$....) - dm=7, dr=4 (immediate dest)
+        cpu, bus = make_cpu([0x19C7, 0x1234, 0x4E71], org=0x20000)
+        bus.mem[0x10:0x14] = b'\x00\x00\x20\x10'   # vector 4 -> 0x2010
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x2010)
+        # PC-relative destination (reg 2) also illegal: 15C7 = move.b d7,(d16,PC)
+        cpu, bus = make_cpu([0x15C7, 0x0004, 0x4E71], org=0x20000)
+        bus.mem[0x10:0x14] = b'\x00\x00\x20\x10'
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x2010)
 
     def test_link_unlk(self):
         cpu, _ = make_cpu([0x4E50, 0xFFFC])  # link a0,#-4

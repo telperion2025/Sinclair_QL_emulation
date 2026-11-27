@@ -11,11 +11,14 @@ ROM_SIZE = 0x4000
 ROM_REGION = 0xC000                # 48KB full-region preservation dumps
 
 # Known QL ROM images, MD5-verified on load. [C] computed from the
-# user-supplied dumps in the resources collection (2026-11-27).
+# user-supplied dumps in the resources collection (2026-11-27), except
+# Minerva 1.98a1 whose md5 matches the GPL bundle in SinclairQL/sQLux
+# (roms/Minerva_1.98a1.bin, git blob sha b1d40c54...).
 KNOWN_ROMS = {
     'PM':  'd70d5ade866aba340d19a815ccd18886',   # QDOS 1.02 / PM
     'AH':  'e162fceef4e435a94cc5476c7785b1e3',   # Sinclair AH
     'Minerva 1.97': 'fe775ffe55f4601c90f893a0a179913a',
+    'Minerva 1.98a1': '42b8fbd18b0efe5b6c6072929887b053',  # GPL (sQLux)
 }   # JM / JS md5s: still to be pinned when a dump is supplied
 
 # Known QL ROM images (verified against published checksums). [S]
