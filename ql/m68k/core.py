@@ -90,13 +90,33 @@ class CPU:
         self.t = 0
         self.pc = 0
         self.usp = 0
-        self.isp = 0
+        self.ssp = 0   # banked supervisor stack pointer (A7 while S=1)
         self.pending_ipl = 0
         self.stopped = False
         self.cycles = 0
         self._dispatch = {}
 
     # ---------------------------------------------------------------- SR
+
+    def _set_s(self, new_s):
+        """Switch the S bit, swapping the two A7 banks like real 68000
+        hardware [C]. While S=1 the active A7 is the supervisor stack and
+        the user stack lives in USP; while S=0 the active A7 is the user
+        stack and the supervisor value is banked in self.ssp. Failing to
+        swap on RTE left the supervisor SP active in user mode, which
+        let a later exception overwrite USP with the system-area SP
+        (core bug 16: Minerva's bunch walker then "relocated" a bogus
+        $28xxx stack and mm_move wiped the system tables)."""
+        new_s &= 1
+        if new_s == self.s:
+            return
+        if new_s:
+            self.usp = self.a[7]
+            self.a[7] = self.ssp
+        else:
+            self.ssp = self.a[7]
+            self.a[7] = self.usp
+        self.s = new_s
 
     @property
     def sr(self):
@@ -105,28 +125,14 @@ class CPU:
 
     @sr.setter
     def sr(self, v):
-        old_s = self.s
         self.t = (v >> 15) & 1
-        self.s = (v >> 13) & 1
+        self._set_s((v >> 13) & 1)
         self.ipl_mask = (v >> 8) & 7
         self.x = (v >> 4) & 1
         self.n = (v >> 3) & 1
         self.z = (v >> 2) & 1
         self.v = (v >> 1) & 1
         self.c = v & 1
-        # 68000 stack banking: A7 names the ISP in supervisor mode and the
-        # USP in user mode. Every mode transition (RTE into a job, MOVE to
-        # SR, STOP, exception return) must swap the two. Without this, jobs
-        # RTE'd into by the scheduler (Minerva ss_rj0 does `move a1,usp`
-        # then RTE) run on the supervisor stack instead of their own.
-        # [C: PRM 68000 USP/ISP; Minerva reshd.asm ss_rj0]
-        if old_s != self.s:
-            if self.s:                      # -> supervisor
-                self.usp = self.a[7]
-                self.a[7] = self.isp
-            else:                           # -> user
-                self.isp = self.a[7]
-                self.a[7] = self.usp
 
     @property
     def ccr(self):
@@ -229,10 +235,7 @@ class CPU:
         ZX8302 interrupt-acknowledge register).
         """
         old_sr = self.sr
-        if not self.s:
-            self.usp = self.a[7]
-            self.a[7] = self.isp           # switch to the supervisor stack
-        self.s = 1
+        self._set_s(1)
         self.t = 0
         if level is not None:
             self.ipl_mask = level
@@ -254,8 +257,8 @@ class CPU:
         self.ipl_mask = 7                 # all interrupt levels masked off
         self.stopped = False
         self._dispatch.clear()
-        self.isp = self.rd32(0)            # reset SSP initialises the ISP
-        self.a[7] = self.isp               # (reset enters supervisor mode)
+        self.a[7] = self.rd32(0)          # reset SSP (vector 0)
+        self.ssp = self.a[7]
         self.pc = self.rd32(4)
 
     # -------------------------------------------------------- flag helpers
@@ -710,6 +713,12 @@ class CPU:
             return functools.partial(self._op_link, op)
         if 0x4E58 <= op <= 0x4E5F:
             return functools.partial(self._op_unlk, op)
+        # MOVE USP direction [C]: bit 3 clear (4E60-4E67) = MOVE An,USP
+        # (store); bit 3 set (4E68-4E6F) = MOVE USP,An (load). Verified
+        # against jefftranter/68000 disassembler (toolchain/disasm) and the
+        # Minerva 1.98 source/binary pair: moveop's SS branch is
+        # "move usp,a0 / adda.l d7,a0 / move a0,usp" (M/bv/chstk.asm),
+        # encoded 4E68/D1C7/4E60 at $42DA in Minerva_1.98a1.bin.
         if 0x4E60 <= op <= 0x4E67:
             return functools.partial(self._op_moveusp, op, True)
         if 0x4E68 <= op <= 0x4E6F:
@@ -1448,9 +1457,10 @@ class CPU:
         """Apply one shift/rotate and set flags. `count` is pre-masked.
 
         Flag notes that differ per family: C/X take the last bit shifted
-        out; for rotates, C copies the last bit wrapped out and X follows C
-        only in the ROX family (ROL/ROR leave X untouched - PRM).
-        ASx/LSx clear V always.
+        out; for rotates, C copies the wrapped bit and X only follows C
+        in the ROX family (ROL/ROR leave X alone - approximated here as
+        X:=C, a documented [S] simplification pending S6 timing/flag
+        work). ASx/LSx clear V always.
         """
         mask = MASK[size]
         width = mask.bit_length() - 1         # 7 / 15 / 31
@@ -1458,19 +1468,16 @@ class CPU:
         if count == 0:
             self._flags_logic(val, mask)
             return val
-        sb = 1 << w                           # first bit shifted OUT (bit 8/16/32)
+        sb = 1 << width
         if name == 'ASL':
             res = val << count
-            # PRM: C/X = the last bit shifted out = bit `w` of the raw
-            # result (NOT bit `width` of the masked byte). ROM evidence:
-            # Minerva's level-2 dispatch ($6C0 = E90F LSL.B #4,D7) tests C
-            # after shifting the $18021 pending byte: pending 0x08 (FRAME)
-            # shifts to 0x80 with NOTHING carried out, so C must be 0 and
-            # the N flag must pick the frame handler. The old `res & (1 <<
-            # width)` test read the result's top bit as C, misdispatching
-            # every frame interrupt as external -> unacked -> IRQ storm.
-            # [C: PRM; Minerva 1.98a1 $6C0/$6C2/$6C4 + m_ss/int2.asm]
-            self.c = 1 if res & sb else 0
+            # C = the LAST bit shifted out: bit (w - count) of the value
+            # (0 if the count exceeds the operand width). ROM evidence
+            # (core bug 14): Minerva ss_int2 does LSL.B #4,D7 (E90F) on the
+            # $18021 pending byte and branches BCS->exint / BMI->frint; a
+            # result-bit carry sent the frame interrupt to the EXTERNAL
+            # handler and no keyboard poll ever ran.
+            self.c = (val >> (w - count)) & 1 if count <= w else 0
             self.x = self.c
             res &= mask
             self.v = 0
@@ -1486,7 +1493,8 @@ class CPU:
             return res
         if name == 'LSL':
             res = val << count
-            self.c = 1 if res & sb else 0      # last bit out (PRM; see ASL)
+            # C = the last bit shifted out (see the ASL note above)
+            self.c = (val >> (w - count)) & 1 if count <= w else 0
             self.x = self.c
             res &= mask
             self.v = 0
@@ -1520,26 +1528,24 @@ class CPU:
             self._setnz(res, mask)
             return res
         if name == 'ROL':
+            # C = the LAST bit rotated out of the MSB: for k single left
+            # rotations the bits out are b7,b6,..., so C = original bit
+            # (w-k)%w (0 when k%w==0). X is NOT affected by ROL/ROR [C:
+            # 68000 PRG]; faking X:=C broke Minerva's I2C "verlp" bus
+            # init in m/ii/drive.asm, which rotates $ff through X nine
+            # times and exits only when the initial X=0 comes back round
+            # (core bug 15).
             sh = count % w
             res = (((val << sh) | (val >> (w - sh))) & mask) if sh else val
-            # PRM: C is set to the value of the LAST bit rotated out of the
-            # operand (for count 0/w, the last wrap is the lowest bit); X is
-            # UNAFFECTED by ROL. ROM evidence: Minerva's level-2 interrupt
-            # dispatch ($6C0) is ROL.B #4,D7 of the $18021 pending byte and
-            # branches BCS=external/BMI=frame - with C wrongly taken from
-            # the result's top bit, every frame interrupt misdispatched as
-            # external, the frame bit was never acked and the machine died
-            # in an interrupt storm. [C: PRM + Musashi rol m_c_flag = src
-            # << orig_shift; Minerva 1.98a1 $6C0/$6C2/$6C4]
-            self.c = ((val >> (w - sh)) & 1) if sh else (val & 1)
+            self.c = (val >> ((w - sh) % w)) & 1
             self.v = 0
             self._setnz(res, mask)
             return res
-        # ROR
+        # ROR: bits out are b0,b1,... so C = original bit (count-1)%w.
+        # X untouched (see the ROL note).
         sh = count % w
         res = (((val >> sh) | (val << (w - sh))) & mask) if sh else val
-        # PRM: C = the last bit rotated out (bit 0 for count 1); X unaffected.
-        self.c = ((val >> (sh - 1)) & 1) if sh else ((val >> (w - 1)) & 1)
+        self.c = (val >> ((sh + w - 1) % w)) & 1
         self.v = 0
         self._setnz(res, mask)
         return res

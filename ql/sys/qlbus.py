@@ -10,7 +10,9 @@ import time
 
 from ql.m68k.core import CPU
 from ql.sys.memorymap import MemoryMap, RAM_BASE
-from ql.chips.zx8302 import ZX8302, INT_FRAME, MASK_FRAME
+from ql.chips.zx8302 import (ZX8302, INT_FRAME, INT_EXTERNAL, INT_GAP,
+                             INT_INTERFACE, INT_TRANSMIT, MASK_GAP,
+                             MASK_INTERFACE, MASK_TRANSMIT)
 from ql.chips.zx8301 import ZX8301
 from ql.ipc.ipc8049 import IPC8049
 from ql.sys.keyboard import Keyboard
@@ -23,6 +25,7 @@ CYCLES_PER_FRAME = CPU_HZ // FRAME_HZ          # 150000 [S] contention: TBD
 class QLMachine:
     def __init__(self, contention=1.0):
         self.zx8302 = ZX8302()
+        self.zx8302.on_irq_change = self._update_ipl
         self.bus = MemoryMap(self.zx8302)
         self.cpu = CPU(self.bus)
         self.zx8301 = ZX8301(self.bus.ram)
@@ -45,12 +48,18 @@ class QLMachine:
         self.zx8302.raise_irq(INT_FRAME)
 
     def _update_ipl(self):
-        # Real hardware: the ZX8302 asserts the single IPL1 line (level 2)
-        # whenever ANY of its interrupt bits is pending - the pending/mask
-        # bits in $18021 do NOT gate the line (except GAP regeneration).
-        # Minerva's level-2 dispatch reads $18021 to decide which handler
-        # to run. [C: MAME zx8302 trigger_interrupt/ql.cpp ipl1l wiring]
-        active = 2 if self.zx8302.irq_pending else 0
+        # All ZX8302 interrupts reach the CPU at level 2 (autovector 26)
+        # [C: MAME asserts one IPL line for the chip]. FRAME and EXTERNAL
+        # are always enabled; transmit/interface/gap are gated by the
+        # masks written to $18021 bits 7-5 [C: int2.asm + MAME].
+        p = self.zx8302.irq_pending
+        m = self.zx8302.irq_mask
+        active = 0
+        if (p & (INT_FRAME | INT_EXTERNAL)
+                or (p & INT_TRANSMIT and m & MASK_TRANSMIT)
+                or (p & INT_INTERFACE and m & MASK_INTERFACE)
+                or (p & INT_GAP and m & MASK_GAP)):
+            active = 2
         self.cpu.pending_ipl = active
 
     def run_frame(self):

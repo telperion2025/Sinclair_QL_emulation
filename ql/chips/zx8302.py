@@ -1,19 +1,22 @@
 """ZX8302 ULA: RTC, status, interrupt control, IPC link, MDV control. [C]
 
-Register facts from MAME zx8302.cpp + Sinclair Service Manual:
+Register facts from MAME zx8302.cpp + Minerva m/inc/pc + int2.asm:
   0x18000/01 RTC read  : 32-bit big-endian seconds counter (base 1979).
   0x18020 status read  : b0 net, b1 TX full, b2 RX full, b3 MDV GAP,
-                         b4 SER1 DTR? (per MAME: b4/b5 SER1/SER2 lines),
-                         b6 IPC busy, b7 COMDATA.
-  0x18021 IRQ status   : bits 7-5 = interrupt MASKs (EXT/FRAME/TRANSMIT),
-                         bits 4-0 = pending INTs (b1 GAP, b2 INTERFACE,
-                         b3 TRANSMIT, b4 FRAME, b0 EXTERNAL); a write
-                         CLEARS the pending bits that are 0 in bits 4-0.
-                         (MAME: write value ~v & 0x1f clears those bits.)
+                         b4 SER1 DTR, b5 SER2 CTS, b6 IPC busy,
+                         b7 COMDATA answer bit from the IPC link.
+  0x18021 pc_intr      : read = pending bits 4-0 (b0 EXTERNAL, b1 GAP,
+                         b2 INTERFACE, b3 TRANSMIT, b4 FRAME) [C MAME];
+                         write: bits 7-5 set the transmit/interface/gap
+                         MASKs, and a SET bit in bits 4-0 CLEARS that
+                         pending interrupt [C: MAME irq_acknowledge_w].
+                         FRAME and EXTERNAL have NO mask: they are always
+                         enabled [C: int2.asm dispatch + pc.inc]. Minerva
+                         keeps the written value in the sv_pcint shadow.
   0x18063 display ctrl (ZX8301): b1 display off, b3 mode8, b7 base 0x28000.
 
-IRQ line to CPU: level 2 (frame), autovector 26; GAP is level 1? Per MAME
-both share one 68008 IPL line at level 2. [S] exact IPL levels, config.
+IRQ line to CPU: every ZX8302 interrupt reaches the 68008 at level 2
+(autovector 26) [C: MAME single IPL line for the chip].
 """
 
 import time
@@ -24,9 +27,12 @@ INT_TRANSMIT = 0x04
 INT_FRAME = 0x08
 INT_EXTERNAL = 0x10
 
-MASK_TRANSMIT = 0x20
-MASK_FRAME = 0x40
-MASK_EXTERNAL = 0x80
+# Write $18021 bits 7-5 gate transmit/interface/gap. The FRAME and
+# EXTERNAL interrupts are always enabled (no mask bit) [C: MAME zx8302 +
+# Minerva int2.asm: "lsl.b #4 / bcs exint / bmi frint"].
+MASK_GAP = 0x20
+MASK_INTERFACE = 0x40
+MASK_TRANSMIT = 0x80
 
 RTC_EPOCH_OFFSET = 283996800            # base 1979-01-01 vs 1970 epoch [C]
 
@@ -39,7 +45,7 @@ class ZX8302:
         self._rtc_set = None               # staged halves of an RTC-set write
         self.rx_byte = 0                   # byte staged by the IPC over the link
         self.irq_pending = 0x00
-        self.irq_mask = MASK_FRAME | MASK_TRANSMIT | MASK_EXTERNAL
+        self.irq_mask = 0x00                 # transmit/interface/gap masks
         self.status = 0x00
         # transmit control (0x18002) [C]
         self.baud_code = 0                  # 19200 >> code
@@ -50,29 +56,25 @@ class ZX8302:
         self.ipc = None                     # attached IPC8049 object
         self.rtc_frac = 0.0                 # sub-second accumulator [S]
         self.on_frame_irq = None            # callable(cpu) set by glue
+        self.on_irq_change = None           # callable() set by the machine
 
     # ------------------------------------------------------------- regs
     def read_reg(self, off):
         if off <= 0x03:                       # RTC 32-bit BE counter read
             return (self.rtc >> (8 * (3 - off))) & 0xFF
-        if off == 0x20:                      # status
+        if off == 0x20:                      # status read (pc_ipcrd)
             st = self.status & 0x0F          # net/TX/RX/GAP lines we track
             # b4 SER1 DTR, b5 SER2 CTS: [TBD] wire to a serial port model
-            if self.ipc is not None and self.ipc.comdata:
-                st |= 0x80                   # COMDATA from the IPC
-            if self.ipc is not None and self.ipc.busy:
-                st |= 0x40                   # IPC busy
+            if self.ipc is not None:
+                if self.ipc.comdata:
+                    st |= 0x80               # COMDATA answer bit from IPC
+                if self.ipc.busy:
+                    st |= 0x40               # IPC busy (bit consumed yet)
             if self.mdv_gap:
                 st |= 0x08
             return st
-        if off == 0x21:                      # interrupt status
-            # Real chip (MAME zx8302_device::irq_status_r): the read returns
-            # ONLY the pending interrupt bits 4-0. The mask bits 7-5 are
-            # write-only. Minerva's interrupt dispatch (m/ss/int2.asm) reads
-            # the word at $18020 and shifts the $18021 byte up 4 bits to
-            # test the pending bits, so mask bits here would misdispatch.
-            # [C: MAME zx8302.cpp irq_status_r + Minerva int2.asm]
-            return self.irq_pending & 0x1F
+        if off == 0x21:                      # interrupt pending (pc_intr)
+            return self.irq_pending & 0x1F   # masks are write-only [C MAME]
         if off == 0x22 and self.mdv is not None:
             return self.mdv.read_track(1)
         if off == 0x23:
@@ -99,32 +101,21 @@ class ZX8302:
             self.baud_code = val & 0x07
             self.ser_mode = (val >> 3) & 0x03
             return
-        if off == 0x03:                      # IPC command
+        if off == 0x03:                      # IPC link bit (pc_ipcwr)
             if self.ipc is not None:
-                self.ipc.command(val)
+                self.ipc.link_write(val)
             return
         if off == 0x20:                      # microdrive control
             if self.mdv is not None:
                 self.mdv.control(val)
             return
         if off == 0x21:                      # interrupt acknowledge
-            # Real chip (MAME zx8302_device::irq_acknowledge_w):
-            #   m_irq_mask = data & 0xe0
-            #   m_irq &= ~(data & 0x1f)
-            # i.e. bits 7-5 latch the mask register, and writing a ONE in
-            # bits 4-0 CLEARS that pending interrupt. Minerva's frame
-            # interrupt handler acks by writing sv_pcint | (1<<pc.intrf):
-            # the frame bit set = clear it. (Our old inverted law left the
-            # frame interrupt pending forever and the mask at 0, which
-            # froze all frame interrupts after boot: the keyboard poll
-            # never ran and IO.FBYTE hung.)
-            # [C: MAME zx8302.cpp irq_acknowledge_w + Minerva int2.asm frint]
+            # bits 7-5 gate transmit/interface/gap; writing a SET bit in
+            # bits 4-0 CLEARS that pending interrupt [C: MAME irq_acknowledge_w]
             self.irq_mask = val & 0xE0
-            self.irq_pending &= ~(val & 0x1F) & 0x1F
-            # The GAP interrupt regenerates while the gap level is present
-            # and its mask is enabled (Minerva relies on this). [C: MAME]
-            if self.irq_mask & 0x20 and self.mdv_gap:
-                self.irq_pending |= 0x01
+            self.irq_pending &= ~(val & 0x1F)
+            if self.on_irq_change is not None:
+                self.on_irq_change()
             return
         if off == 0x22:                      # transmit data
             self.tx_byte(val)
@@ -140,9 +131,13 @@ class ZX8302:
     # ------------------------------------------------------------- IRQs
     def raise_irq(self, bit):
         self.irq_pending |= bit
+        if self.on_irq_change is not None:
+            self.on_irq_change()
 
     def clear_irq(self, bit):
         self.irq_pending &= ~bit & 0x1F
+        if self.on_irq_change is not None:
+            self.on_irq_change()
 
     def frame_fire(self):
         """Called by the scheduler once per video frame."""

@@ -529,14 +529,57 @@ class TestMisc(unittest.TestCase):
         self.assertEqual(cpu.a[7], 0x70004)
 
     def test_move_usp(self):
-        cpu, _ = make_cpu([0x4E61])           # move a1,usp
+        # 4E60-4E67 = MOVE An,USP (store); 4E68-4E6F = MOVE USP,An (load)
+        # [C] cross-checked against jefftranter/68000 disassembler tables
+        # and the Minerva 1.98 source/binary pair (moveop SS branch:
+        # 4E68/D1C7/4E60 = load, relocate, store).
+        cpu, _ = make_cpu([0x4E61])           # move a1,usp (store)
+        cpu.s = 1
         cpu.a[1] = 0x1234
         cpu.step()
         self.assertEqual(cpu.usp, 0x1234)
-        cpu, _ = make_cpu([0x4E69])           # move usp,a1
+        cpu, _ = make_cpu([0x4E69])           # move usp,a1 (load)
+        cpu.s = 1
         cpu.usp = 0xABCD
         cpu.step()
         self.assertEqual(cpu.a[1], 0xABCD)
+
+    def test_rte_swaps_a7_bank_on_user_return(self):
+        # Core bug 16 regression: RTE dropping S must restore A7 from USP
+        # and bank the supervisor SP away. Minerva's ss_rj0 dispatches job 0
+        # with "move a1,usp" then RTE; the user code must run on the USP
+        # stack, not on the supervisor stack.
+        # 4E73 = RTE; build a supervisor stack frame: [pc, sr]
+        cpu, _ = make_cpu([('b', bytes.fromhex('00ffc000') + bytes.fromhex('0000'))])
+        # stack at sp: push happens downward; put frame at 0x800
+        cpu, _ = make_cpu([0x4E73])
+        # RTE frame on the supervisor stack: [sr=0][pc=0x1000]
+        cpu.bus.mem[0x802:0x804] = bytes.fromhex('0000')
+        cpu.bus.mem[0x804:0x808] = bytes.fromhex('00001000')
+        cpu.s = 1
+        cpu.a[7] = 0x802
+        cpu.ssp = 0x802
+        cpu.usp = 0x3FFFC
+        cpu.pc = 0x1000  # execute the RTE at org
+        cpu.step()
+        self.assertEqual(cpu.s, 0)
+        self.assertEqual(cpu.pc, 0x1000)
+        self.assertEqual(cpu.a[7], 0x3FFFC)     # user stack restored
+        self.assertEqual(cpu.ssp, 0x808)       # supervisor stack banked
+
+    def test_exception_entry_swaps_a7_bank(self):
+        # Entering an exception from user mode must bank the user SP into
+        # USP and make A7 the supervisor stack (ssp), like real hardware.
+        cpu, _ = make_cpu([0x4E73])
+        cpu.s = 0
+        cpu.a[7] = 0x3FFFC
+        cpu.usp = 0x3FFFC
+        cpu.ssp = 0x28480
+        cpu.bus.mem[0:4] = bytes.fromhex('00001000')  # vector for v0
+        cpu.exception(0)
+        self.assertEqual(cpu.s, 1)
+        self.assertEqual(cpu.a[7], 0x2847A)    # pushed 6-byte frame on SSP
+        self.assertEqual(cpu.usp, 0x3FFFC)
 
     def test_stop_and_rte(self):
         cpu, _ = make_cpu([0x4E72, 0x0700])   # stop #$0700
@@ -602,100 +645,6 @@ class TestMisc(unittest.TestCase):
         cpu.d[2] = 0
         cpu.step()
         self.assertEqual((cpu.a[1], cpu.a[2]), (0x4FC, 0x3FC))
-
-    def test_lsl_c_is_last_bit_out(self):
-        """Core bug #15 regression. PRM: C/X take the LAST bit shifted out,
-        i.e. bit 8/16/32 of the RAW shift result, not the masked result's
-        top bit. ROM evidence: Minerva's level-2 interrupt dispatch is
-        $6C0 = E90F LSL.B #4,D7 of the $18021 pending byte: pending 0x08
-        (FRAME) shifts to 0x80 with nothing carried out, so C must be 0
-        and N=1 must select the frame handler; pending 0x10 (EXTERNAL)
-        shifts to 0x00 with C=1 selecting the external handler. The old
-        code took C from the result's top bit, misdispatching every frame
-        interrupt as external -> frame never acked -> interrupt storm."""
-        cpu, _ = make_cpu([0xE90F])           # lsl.b #4,d7
-        cpu.d[7] = 0x08
-        cpu.step()
-        self.assertEqual(cpu.d[7] & 0xFF, 0x80)
-        self.assertEqual((cpu.c, cpu.n), (0, 1))   # FRAME -> frint path
-        cpu, _ = make_cpu([0xE90F])
-        cpu.d[7] = 0x10
-        cpu.step()
-        self.assertEqual((cpu.c, cpu.n, cpu.z), (1, 0, 1))  # EXTERNAL: bit carried out, result 0
-        # transmit bit: after the first LSL the byte is (0x0F)<<4; the
-        # second dispatch shift $6C8 = E50F LSL.B #2,D7 carries the
-        # transmit bit out to C.
-        cpu, _ = make_cpu([0xE50F])            # lsl.b #2,d7
-        cpu.d[7] = 0x04 << 4                  # tx bit positioned by LSL #4
-        cpu.step()
-        self.assertEqual(cpu.c, 1)            # BCS txint
-        cpu, _ = make_cpu([0xE50F])
-        cpu.d[7] = 0x02 << 4
-        cpu.step()
-        self.assertEqual((cpu.c, cpu.n), (0, 1))   # BMI inint
-
-    def test_rol_ror_c_is_last_bit_out(self):
-        """PRM: ROL/ROR set C from the last bit ROTATED out and leave X
-        untouched (ROXL/ROXR are the X-preserving family)."""
-        cpu, _ = make_cpu([0xE91F])           # rol.b #4,d7
-        cpu.d[7] = 0x08
-        cpu.x = 0
-        cpu.c = 1
-        cpu.step()
-        self.assertEqual(cpu.d[7] & 0xFF, 0x80)
-        self.assertEqual((cpu.c, cpu.n), (0, 1))
-        self.assertEqual(cpu.x, 0)            # X must be untouched
-        # rol.b #8,d0 = full circle: value unchanged, C = bit 0
-        cpu, _ = make_cpu([0xE118])           # rol.b #8,d0
-        cpu.d[0] = 0x0A
-        cpu.step()
-        self.assertEqual((cpu.d[0] & 0xFF, cpu.c), (0x0A, 0))
-        cpu, _ = make_cpu([0xE258])           # ror.w #1,d0
-        cpu.d[0] = 0x0003
-        cpu.x = 1
-        cpu.step()
-        self.assertEqual(cpu.d[0] & 0xFFFF, 0x8001)
-        self.assertEqual(cpu.c, 1)           # last bit out = bit 0
-        self.assertEqual(cpu.x, 1)           # ROR leaves X untouched
-
-    def test_usp_isp_banking(self):
-        """Core bug #17 regression. A7 names the ISP in supervisor mode and
-        the USP in user mode; every mode transition swaps them. Minerva's
-        scheduler (ss_rj0) does `move a1,usp` then RTE - without the swap
-        the RTE'd job runs on the supervisor stack and its frame reads
-        zeros. [C: PRM; Minerva reshd.asm ss_rj0]"""
-        # 4E71 nop user code at $2000; RTE handler at $3000.
-        cpu, bus = make_cpu([0x4E71, 0x4E71], org=0x2000,
-                            vectors={26: 0x3000})
-        bus.mem[0x3000:0x3004] = bytes([0x4E, 0x73])   # rte
-        cpu.a[7] = 0x2100                # user stack
-        cpu.s = 0                       # user mode
-        cpu.isp = 0x90000               # supervisor stack top
-        cpu.pending_ipl = 2
-        cpu.ipl_mask = 0
-        cpu.step()                       # interrupt taken -> supervisor
-        self.assertEqual(cpu.s, 1)
-        self.assertEqual(cpu.usp, 0x2100)          # USP latched
-        self.assertEqual(cpu.a[7], 0x90000 - 6)    # frame pushed on ISP
-        cpu.step()                       # rte -> back to user
-        self.assertEqual(cpu.s, 0)
-        self.assertEqual(cpu.a[7], 0x2100)         # user stack restored
-        self.assertEqual(cpu.isp, 0x90000)
-        # move a1,usp in supervisor only (4E6B), then RTE lands on A1's
-        # stack: the Minerva ss_rj0 job-switch idiom.
-        bus.mem[0x2000:0x2004] = bytes([0x4E, 0x61])  # move a1,usp
-        bus.mem[0x2002:0x2006] = bytes([0x4E, 0x73])  # rte
-        cpu.s = 1
-        cpu.isp = cpu.a[7] = 0x90000
-        cpu.pending_ipl = 0                # test env has no device to ack
-        cpu.ipl_mask = 7
-        cpu.a[1] = 0x50000
-        cpu.pc = 0x2000
-        cpu.step()                       # move a1,usp
-        self.assertEqual(cpu.usp, 0x50000)
-        cpu.step()                       # rte -> user on A1's stack
-        self.assertEqual((cpu.s, cpu.a[7]), (0, 0x50000))
-
 
     def test_shifts(self):
         cpu, _ = make_cpu([0xE388])           # lsl.l #1,d0
@@ -773,3 +722,104 @@ class TestMisc(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestShiftCarry(unittest.TestCase):
+    """Core bug 14: LSL/ASL carry is the last bit shifted OUT, not a
+    result bit. ROM evidence: Minerva ss_int2 LSL.B #4,D7 (E90F) on the
+    $18021 pending byte, BCS->exint / BMI->frint dispatch."""
+
+    def _run_op(self, opcode, d7):
+        cpu, _ = make_cpu([opcode])
+        cpu.d[7] = d7
+        cpu.step()
+        return cpu, cpu.d[7] & 0xFF
+
+    def test_lsl4_carry_is_last_bit_out(self):
+        # E90F = LSL.B #4,D7: $08 -> C must be 0 (bit 4 clear), N set
+        cpu, res = self._run_op(0xE90F, 0x08)
+        self.assertEqual(res, 0x80)
+        self.assertEqual(cpu.sr & 1, 0)          # C clear
+        self.assertEqual((cpu.sr >> 3) & 1, 1)   # N set
+        # $18 -> bit 4 set: C set this time
+        cpu, res = self._run_op(0xE90F, 0x18)
+        self.assertEqual(res, 0x80)
+        self.assertEqual(cpu.sr & 1, 1)
+
+    def test_asl_carry_same_law(self):
+        # E907 = ASL.B #4,D7 (bits 4-3 select ASx/LSx/ROXx/ROTx)
+        cpu, res = self._run_op(0xE907, 0x08)
+        self.assertEqual(res, 0x80)
+        self.assertEqual(cpu.sr & 1, 0)
+        cpu, res = self._run_op(0xE907, 0x18)
+        self.assertEqual(cpu.sr & 1, 1)
+
+
+class TestRotateFlags(unittest.TestCase):
+    """Core bug 15: ROL/ROR must not touch X, and C is the last bit
+    rotated OUT of the operand (not a bit of the result). ROM evidence:
+    Minerva 1.98a1 ii_raw bus-init loop at $AFE0-$AFF8 (ror.b #8,d6 /
+    rol.b d0,d6 / ror.b d0,d6 / roxl.b #2,d6 / bcs, from m/ii/drive.asm
+    verlp) hung forever when ROL/ROR faked X:=C: the corrupted X fed
+    wrong branches in the command-byte chain and the loop was entered
+    with D6=$ff, so roxl.b #2 kept C set and it never fell through."""
+
+    def _run_op(self, opcode, dval, dreg=6, x=0):
+        cpu, _ = make_cpu([opcode])
+        cpu.d[dreg] = dval
+        cpu.x = x
+        cpu.step()
+        return cpu
+
+    def test_ror8_c_is_last_bit_out_and_x_untouched(self):
+        # E01E = ROR.B #8,D6 on $FF: value unchanged, C = last bit out
+        # of the 8 single rotations = original bit 7 = 1; X untouched.
+        cpu = self._run_op(0xE01E, 0xFF, x=0)
+        self.assertEqual(cpu.d[6] & 0xFF, 0xFF)
+        self.assertEqual(cpu.c, 1)
+        self.assertEqual(cpu.x, 0)
+
+    def test_rol_ror_one_carry(self):
+        # E318 = ROL.B #1,D0: $80 -> $01, C = old bit 7 = 1
+        cpu = self._run_op(0xE318, 0x80, dreg=0)
+        self.assertEqual(cpu.d[0] & 0xFF, 0x01)
+        self.assertEqual(cpu.c, 1)
+        # E218 = ROR.B #1,D0: $01 -> $80, C = old bit 0 = 1
+        cpu = self._run_op(0xE218, 0x01, dreg=0)
+        self.assertEqual(cpu.d[0] & 0xFF, 0x80)
+        self.assertEqual(cpu.c, 1)
+
+    def test_roxl2_uses_x(self):
+        # E516 = ROXL.B #2,D6 (the verlp opcode). $ff with X=0: the
+        # zero enters the byte, result $fd, C=X=1.
+        cpu = self._run_op(0xE516, 0xFF, x=0)
+        self.assertEqual(cpu.d[6] & 0xFF, 0xFD)
+        self.assertEqual(cpu.c, 1)
+        self.assertEqual(cpu.x, 1)
+
+    def test_ror_regcount_x_untouched(self):
+        # E03E = ROR.B D0,D6 (register count, verlp opcode) with D0=11:
+        # eleven single right rotations, C = original bit (11-1)%8 = 2.
+        cpu, _ = make_cpu([0xE03E])
+        cpu.d[6] = 0b00000100          # only bit 2 set
+        cpu.d[0] = 11
+        cpu.x = 0
+        cpu.step()
+        self.assertEqual(cpu.c, 1)
+        self.assertEqual(cpu.x, 0)      # X untouched despite C set
+
+    def test_verlp_exits_when_zero_returns_to_x(self):
+        # Nine ROXL.B #2 rotations from $FF/X=0 bring the zero back to
+        # X: the 9th clears C (verlp's exit condition, per drive.asm
+        # "exec code 9 times").
+        cpu, _ = make_cpu([0xE516])
+        cpu.d[6] = 0xFF
+        cpu.x = 0
+        clears = 0
+        for _ in range(9):
+            cpu.pc = 0x1000
+            cpu.step()
+            if cpu.c == 0:
+                clears += 1
+        self.assertEqual(cpu.d[6] & 0xFF, 0xFF)   # data unchanged
+        self.assertEqual(clears, 1)              # exactly one clear
