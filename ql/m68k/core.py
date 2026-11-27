@@ -90,12 +90,33 @@ class CPU:
         self.t = 0
         self.pc = 0
         self.usp = 0
+        self.ssp = 0   # banked supervisor stack pointer (A7 while S=1)
         self.pending_ipl = 0
         self.stopped = False
         self.cycles = 0
         self._dispatch = {}
 
     # ---------------------------------------------------------------- SR
+
+    def _set_s(self, new_s):
+        """Switch the S bit, swapping the two A7 banks like real 68000
+        hardware [C]. While S=1 the active A7 is the supervisor stack and
+        the user stack lives in USP; while S=0 the active A7 is the user
+        stack and the supervisor value is banked in self.ssp. Failing to
+        swap on RTE left the supervisor SP active in user mode, which
+        let a later exception overwrite USP with the system-area SP
+        (core bug 16: Minerva's bunch walker then "relocated" a bogus
+        $28xxx stack and mm_move wiped the system tables)."""
+        new_s &= 1
+        if new_s == self.s:
+            return
+        if new_s:
+            self.usp = self.a[7]
+            self.a[7] = self.ssp
+        else:
+            self.ssp = self.a[7]
+            self.a[7] = self.usp
+        self.s = new_s
 
     @property
     def sr(self):
@@ -105,7 +126,7 @@ class CPU:
     @sr.setter
     def sr(self, v):
         self.t = (v >> 15) & 1
-        self.s = (v >> 13) & 1
+        self._set_s((v >> 13) & 1)
         self.ipl_mask = (v >> 8) & 7
         self.x = (v >> 4) & 1
         self.n = (v >> 3) & 1
@@ -214,9 +235,7 @@ class CPU:
         ZX8302 interrupt-acknowledge register).
         """
         old_sr = self.sr
-        if not self.s:
-            self.usp = self.a[7]
-        self.s = 1
+        self._set_s(1)
         self.t = 0
         if level is not None:
             self.ipl_mask = level
@@ -238,7 +257,8 @@ class CPU:
         self.ipl_mask = 7                 # all interrupt levels masked off
         self.stopped = False
         self._dispatch.clear()
-        self.a[7] = self.rd32(0)
+        self.a[7] = self.rd32(0)          # reset SSP (vector 0)
+        self.ssp = self.a[7]
         self.pc = self.rd32(4)
 
     # -------------------------------------------------------- flag helpers
@@ -693,6 +713,12 @@ class CPU:
             return functools.partial(self._op_link, op)
         if 0x4E58 <= op <= 0x4E5F:
             return functools.partial(self._op_unlk, op)
+        # MOVE USP direction [C]: bit 3 clear (4E60-4E67) = MOVE An,USP
+        # (store); bit 3 set (4E68-4E6F) = MOVE USP,An (load). Verified
+        # against jefftranter/68000 disassembler (toolchain/disasm) and the
+        # Minerva 1.98 source/binary pair: moveop's SS branch is
+        # "move usp,a0 / adda.l d7,a0 / move a0,usp" (M/bv/chstk.asm),
+        # encoded 4E68/D1C7/4E60 at $42DA in Minerva_1.98a1.bin.
         if 0x4E60 <= op <= 0x4E67:
             return functools.partial(self._op_moveusp, op, True)
         if 0x4E68 <= op <= 0x4E6F:

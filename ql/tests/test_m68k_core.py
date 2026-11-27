@@ -529,14 +529,57 @@ class TestMisc(unittest.TestCase):
         self.assertEqual(cpu.a[7], 0x70004)
 
     def test_move_usp(self):
-        cpu, _ = make_cpu([0x4E61])           # move a1,usp
+        # 4E60-4E67 = MOVE An,USP (store); 4E68-4E6F = MOVE USP,An (load)
+        # [C] cross-checked against jefftranter/68000 disassembler tables
+        # and the Minerva 1.98 source/binary pair (moveop SS branch:
+        # 4E68/D1C7/4E60 = load, relocate, store).
+        cpu, _ = make_cpu([0x4E61])           # move a1,usp (store)
+        cpu.s = 1
         cpu.a[1] = 0x1234
         cpu.step()
         self.assertEqual(cpu.usp, 0x1234)
-        cpu, _ = make_cpu([0x4E69])           # move usp,a1
+        cpu, _ = make_cpu([0x4E69])           # move usp,a1 (load)
+        cpu.s = 1
         cpu.usp = 0xABCD
         cpu.step()
         self.assertEqual(cpu.a[1], 0xABCD)
+
+    def test_rte_swaps_a7_bank_on_user_return(self):
+        # Core bug 16 regression: RTE dropping S must restore A7 from USP
+        # and bank the supervisor SP away. Minerva's ss_rj0 dispatches job 0
+        # with "move a1,usp" then RTE; the user code must run on the USP
+        # stack, not on the supervisor stack.
+        # 4E73 = RTE; build a supervisor stack frame: [pc, sr]
+        cpu, _ = make_cpu([('b', bytes.fromhex('00ffc000') + bytes.fromhex('0000'))])
+        # stack at sp: push happens downward; put frame at 0x800
+        cpu, _ = make_cpu([0x4E73])
+        # RTE frame on the supervisor stack: [sr=0][pc=0x1000]
+        cpu.bus.mem[0x802:0x804] = bytes.fromhex('0000')
+        cpu.bus.mem[0x804:0x808] = bytes.fromhex('00001000')
+        cpu.s = 1
+        cpu.a[7] = 0x802
+        cpu.ssp = 0x802
+        cpu.usp = 0x3FFFC
+        cpu.pc = 0x1000  # execute the RTE at org
+        cpu.step()
+        self.assertEqual(cpu.s, 0)
+        self.assertEqual(cpu.pc, 0x1000)
+        self.assertEqual(cpu.a[7], 0x3FFFC)     # user stack restored
+        self.assertEqual(cpu.ssp, 0x808)       # supervisor stack banked
+
+    def test_exception_entry_swaps_a7_bank(self):
+        # Entering an exception from user mode must bank the user SP into
+        # USP and make A7 the supervisor stack (ssp), like real hardware.
+        cpu, _ = make_cpu([0x4E73])
+        cpu.s = 0
+        cpu.a[7] = 0x3FFFC
+        cpu.usp = 0x3FFFC
+        cpu.ssp = 0x28480
+        cpu.bus.mem[0:4] = bytes.fromhex('00001000')  # vector for v0
+        cpu.exception(0)
+        self.assertEqual(cpu.s, 1)
+        self.assertEqual(cpu.a[7], 0x2847A)    # pushed 6-byte frame on SSP
+        self.assertEqual(cpu.usp, 0x3FFFC)
 
     def test_stop_and_rte(self):
         cpu, _ = make_cpu([0x4E72, 0x0700])   # stop #$0700
