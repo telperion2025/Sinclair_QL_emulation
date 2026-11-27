@@ -251,7 +251,11 @@ class TestBranch(unittest.TestCase):
         self.assertEqual(cpu.pc, pc0 + 2)
 
     def test_dbcc(self):
-        cpu, _ = make_cpu([0x51C8, 0xFFFC])   # dbf d0,-2 (dbra)
+        # DBcc displacement is relative to the EXTENSION WORD address
+        # (not the following instruction as for Bcc), so a self-loop
+        # "dbf d0,*" encodes FFFE - the idiom used by the ROMs' delay
+        # loops (JM TIMER3, Minerva $42C).
+        cpu, _ = make_cpu([0x51C8, 0xFFFE])   # dbf d0,self
         cpu.d[0] = 2
         pc0 = cpu.pc
         cpu.step()

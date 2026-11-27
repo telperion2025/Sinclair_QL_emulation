@@ -302,13 +302,17 @@ class CPU:
             hi = self.fetch16()
             return ('m', (hi << 16) | self.fetch16())
         if reg == 2:
-            return ('m', (self.pc + s16(self.fetch16())) & 0xFFFFFFFF)
+            # (d16,PC): the displacement is measured from the ADDRESS OF
+            # THE EXTENSION WORD, i.e. PC-of-ext, not PC-after-ext (PRM).
+            off = s16(self.fetch16())
+            return ('m', (self.pc - 2 + off) & 0xFFFFFFFF)
         if reg == 3:
+            # (d8,PC,Xn): same extension-word base as above.
             ext = self.fetch16()
             idxreg = (ext >> 12) & 7
             idx = self.a[idxreg] if ext & 0x1000 else self.d[idxreg]
             idx = s16(idx & 0xFFFF) if not ext & 0x800 else s32(idx)
-            return ('m', (self.pc + s8(ext & 0xFF) + idx) & 0xFFFFFFFF)
+            return ('m', (self.pc - 2 + s8(ext & 0xFF) + idx) & 0xFFFFFFFF)
         if reg == 4:
             if size == LONG:
                 return ('i', (self.fetch16() << 16) | self.fetch16())
@@ -1004,6 +1008,11 @@ class CPU:
         self.write_ea(BYTE, ea, 0xFF if self.cond(cc) else 0)
 
     def _op_dbcc(self, op):
+        # [C] DBcc's 16-bit displacement is measured from the ADDRESS
+        # OF THE EXTENSION WORD (not from the following instruction,
+        # as Bcc is): "DBF Dn,self" therefore encodes as FFFE. Verified
+        # against Minerva's TIMER-style delay loops (51CF FFFE at $42C,
+        # self-loop) and the JM listing's "041A TIMER3 DBF D0,TIMER3".
         cc = (op >> 8) & 0xF
         r = op & 7
         off = s16(self.fetch16())
@@ -1011,29 +1020,38 @@ class CPU:
             v = (self.d[r] - 1) & 0xFFFF
             self.d[r] = (self.d[r] & 0xFFFF0000) | v
             if v != 0xFFFF:
-                self.pc = (self.pc + off) & 0xFFFFFFFF
+                self.pc = (self.pc - 2 + off) & 0xFFFFFFFF
 
     # ------------------------------------------------------ group 6 (Bcc)
 
     def _op_bcc(self, op):
-        """Bcc/BSR with all three displacement forms: 8-bit sign-extended,
-        16-bit (8-bit displacement of 0x00), and for the 68020+ 32-bit
-        form - which the 68000 does not have, so 0x0000 stays 16-bit.
-        Branch targets are relative to the address of the word AFTER the
-        whole instruction (self.pc once all extension words are fetched).
+        """Bcc/BSR with the two 68000 displacement forms.
+
+        [C] The displacement base is the word immediately FOLLOWING the
+        opcode word — for the 8-bit form that is simply PC-after-opcode;
+        for the 16-bit form it is the ADDRESS OF THE EXTENSION WORD
+        (i.e. PC-after-opcode again), NOT the word after it. Verified
+        against PM's BRA.W at $50 (ext 00E8 -> $13A = CHKRAMEX, whose
+        TST.L bytes match the JM listing) and BEQ.W at $140 (ext FF12 ->
+        $54, a SUBI/BNE/ADDQ/RTE exception tail); executing either with
+        a +2 base lands mid-instruction. DBcc uses the same base.
+
+        Branch targets are NOT pc-relative to the instruction end: the
+        8-bit and 16-bit forms share the base rule above.
         """
         cc = (op >> 8) & 0xF
         off = op & 0xFF
+        base = self.pc                        # word after the opcode
         if off == 0:
             off = s16(self.fetch16())
         else:
             off = s8(off)
         if cc == 1:                           # BSR
-            self.push32(self.pc)
-            self.pc = (self.pc + off) & 0xFFFFFFFF
+            self.push32(self.pc)              # return addr = instruction end
+            self.pc = (base + off) & 0xFFFFFFFF
             return
         if self.cond(cc):
-            self.pc = (self.pc + off) & 0xFFFFFFFF
+            self.pc = (base + off) & 0xFFFFFFFF
 
     # ---------------------------------------------------------- group 7
 
