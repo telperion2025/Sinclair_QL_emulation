@@ -15,14 +15,16 @@ Spec-first project (house convention: spec before code, [C]/[S]/[TBD]
 confidence marks, never guess past [TBD]). Milestone **M-A (core) is
 complete**: the full 68008 CPU core and the machine layer (memory map,
 ZX8301/ZX8302, IPC keyboard, MDV sector model, headless front-end) are
-implemented with **70 passing unit tests**. Boot conformance (M-B) is
-blocked on a user-supplied ROM — see `roms/ROM_README.md`.
+implemented with **73 passing unit tests**. **M-B (ROM boot conformance)
+is in progress**: booting the real ROMs from `resources/` has already
+flushed out and fixed five 68008 core decode bugs; PM/AH ROMs now pass
+the QDOS power-on memory test and reach the first QDOS TRAP #1 (I/O).
 
 | Stage | Content | Status |
 |---|---|---|
 | S0 | Reference data: close all design-spec [TBD]s | done |
 | M-A | 68008 CPU core + machine layer + tests | done |
-| M-B | ROM boot conformance (needs `roms/ql_jm.rom` + its md5) | blocked |
+| M-B | ROM boot conformance (ROMs in `resources/`) | in progress |
 | S3 | Screen (MODE 4/8) + IPC keyboard → SuperBASIC prompt | with M-B |
 | S4/S5/S6 | Interrupts/RTC calibration, Microdrive, serial/audio | pending |
 
@@ -32,10 +34,10 @@ See `ROADMAP.md` for the full milestone list.
 
 ```
 # headless (stdlib only)
-python3 -m ql.frontends.headless --rom roms/ql_jm.rom --frames 100 --ppm boot.ppm
+python3 -m ql.frontends.headless --rom resources/minerva197.rom --frames 100 --ppm boot.ppm
 
 # interactive (optional pygame)
-python3 -m ql.frontends.pygame_fe --rom roms/ql_jm.rom
+python3 -m ql.frontends.pygame_fe --rom resources/minerva197.rom
 
 # tests (no ROM needed; a fake ROM is used for boot smoke tests)
 python3 -m unittest discover -s ql/tests -t .
@@ -54,7 +56,7 @@ ql/sys/mdv.py         microdrive cartridge (sector-level .mdv model)
 ql/sys/qlbus.py       glue + 50 Hz scheduler (150000 cycles/frame)
 ql/frontends/         headless CLI; pygame (soft dependency)
 ql/tools/             mdvtool (cartridge images), tracer
-ql/tests/             70 unit tests, stdlib unittest
+ql/tests/             73 unit tests, stdlib unittest
 ```
 
 ## Documents
@@ -63,10 +65,15 @@ ql/tests/             70 unit tests, stdlib unittest
 - `docs/ql/reference-data.md` — S0 confirmed port/opcode facts ([C]/[S]).
 - `docs/ql/mdv-format.md` — .mdv image format working notes.
 - `resources/ql.md` — curated source collection.
+- `resources/jmromdis1`, `resources/jmromdis2` — JM ROM disassembly
+  (conformance reference for QDOS internals).
 - `ROADMAP.md` — milestones and status.
 
 ## ROMs
 
-The repo ships no ROM (Sinclair copyright). Place a genuine 16 KB QL ROM
-image at `roms/ql_jm.rom` and see `roms/ROM_README.md` for the md5 pinning
-step. Minerva/SMSQ/E are welcome alternates subject to their licences.
+A copyright notice and geographic-use disclaimer for the ROM images in
+`resources/` is in [resources/ROM_DISCLAIMER.md](resources/ROM_DISCLAIMER.md).
+TL;DR: Sinclair ROMs (JS/JM/PM/AH) are cleared for use in Europe (North-American
+use rights: Holmgren/Davis); **Minerva is licence-clear worldwide and is the
+recommended ROM for this emulator**, especially outside Europe.
+The ROM binaries are not needed to build or run the test suite.
