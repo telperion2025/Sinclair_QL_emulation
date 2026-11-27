@@ -290,9 +290,13 @@ class CPU:
             off = s16(self.fetch16())
             return ('m', (self.a[reg] + off) & 0xFFFFFFFF)
         if mode == 6:
+            # Brief extension word: bits 15-12 = [D/A][reg num] with
+            # bit 15 selecting DATA (0) vs ADDRESS (1) register [C] -
+            # bit 12 belongs to the register NUMBER, not the D/A flag.
+            # Bit 11 = index size: 0 = sign-extended word, 1 = long.
             ext = self.fetch16()
             idxreg = (ext >> 12) & 7
-            idx = self.a[idxreg] if ext & 0x1000 else self.d[idxreg]
+            idx = self.a[idxreg] if (ext >> 15) & 1 else self.d[idxreg]
             idx = s16(idx & 0xFFFF) if not ext & 0x800 else s32(idx)
             return ('m', (self.a[reg] + s8(ext & 0xFF) + idx) & 0xFFFFFFFF)
         # mode 7
@@ -307,10 +311,11 @@ class CPU:
             off = s16(self.fetch16())
             return ('m', (self.pc - 2 + off) & 0xFFFFFFFF)
         if reg == 3:
-            # (d8,PC,Xn): same extension-word base as above.
+            # (d8,PC,Xn): extension-word base; bit 15 of the ext word
+            # selects data (0) vs address (1) index register [C].
             ext = self.fetch16()
             idxreg = (ext >> 12) & 7
-            idx = self.a[idxreg] if ext & 0x1000 else self.d[idxreg]
+            idx = self.a[idxreg] if (ext >> 15) & 1 else self.d[idxreg]
             idx = s16(idx & 0xFFFF) if not ext & 0x800 else s32(idx)
             return ('m', (self.pc - 2 + s8(ext & 0xFF) + idx) & 0xFFFFFFFF)
         if reg == 4:
@@ -489,12 +494,14 @@ class CPU:
         return functools.partial(self._op_imm_alu, op, kind)
 
     def _op_imm_sr(self, op, _, target):
+        # Privilege check BEFORE the immediate fetch: the 68000 aborts
+        # the whole instruction, stacking the address of the OPCODE.
+        if target == 'sr' and not self.s:
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
+            return
         imm = self.fetch16()
         kind = {0: 'or', 1: 'and', 2: 'sub', 3: 'add', 5: 'eor'}[(op >> 9) & 7]
         if target == 'sr':
-            if not self.s:
-                self.exception(V_PRIV)
-                return
             cur = self.sr
         else:
             cur = self.ccr
@@ -808,6 +815,13 @@ class CPU:
                     else:
                         self.wr32(addr, v)
                         addr += 4
+            if m == 3:
+                # [C] postincrement MOVEM advances An by the TOTAL
+                # transferred (count*size), not one operand. PM.ROM
+                # EXITTRAP ($392, MOVEM.L (A7)+,D7/A5-6) leaves A7
+                # 8 bytes short otherwise and the following RTE jumps
+                # to garbage.
+                self.a[reg] = addr & 0xFFFFFFFF
         else:
             if m == 4:                        # -(An): reverse order
                 regs = []
@@ -844,8 +858,15 @@ class CPU:
                             self.a[i - 8] = v & 0xFFFFFFFF
                         else:
                             self.d[i] = v & 0xFFFFFFFF
+                if m == 3:
+                    # [C] postincrement advances An by the full block
+                    self.a[reg] = addr & 0xFFFFFFFF
 
     def _op_move_sr_from(self, op, ccr):
+        if not ccr and not self.s:
+            # stack the faulting OPCODE address; no side effects.
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
+            return
         if (op & 0x38) == 0x08:               # An destination illegal
             self._op_illegal(op)
             return
@@ -853,20 +874,17 @@ class CPU:
         if ea[0] == 'a':
             self._op_illegal(op)
             return
-        if not ccr and not self.s:
-            self.exception(V_PRIV)
-            return
         self.write_ea(WORD, ea, self.ccr if ccr else self.sr)
 
     def _op_move_sr_to(self, op, ccr):
+        if not ccr and not self.s:
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
+            return
         ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
         val = self.read_ea(WORD, ea)
         if ccr:
             self.ccr = val
         else:
-            if not self.s:
-                self.exception(V_PRIV)
-                return
             self.sr = val
 
     def _op_chk(self, op):
@@ -914,7 +932,7 @@ class CPU:
 
     def _op_moveusp(self, op, to_usp):
         if not self.s:
-            self.exception(V_PRIV)
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
             return
         r = op & 7
         if to_usp:
@@ -924,7 +942,7 @@ class CPU:
 
     def _op_reset(self, op):
         if not self.s:
-            self.exception(V_PRIV)
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
             return
         if hasattr(self.bus, 'reset_devices'):
             self.bus.reset_devices()
@@ -937,14 +955,14 @@ class CPU:
 
     def _op_stop(self, op):
         if not self.s:
-            self.exception(V_PRIV)
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
             return
         self.sr = self.fetch16()
         self.stopped = True
 
     def _op_rte(self, op):
         if not self.s:
-            self.exception(V_PRIV)
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
             return
         sr = self.pop16()
         pc = self.pop32()
