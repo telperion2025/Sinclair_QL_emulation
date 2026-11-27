@@ -1,1 +1,96 @@
-{"path":"/home/user/ql/sys/qlbus.py","content":"\"\"\"QL bus glue: CPU + memory map + ZX8302 + ZX8301 + IPC + scheduler.\n\nTiming: the 68008 runs at 7.5 MHz [C]; the video frame is 50 Hz [C], so a\nf
+"""QL bus glue: CPU + memory map + ZX8302 + ZX8301 + IPC + scheduler.
+
+Timing: the 68008 runs at 7.5 MHz [C]; the video frame is 50 Hz [C], so a
+frame is 150000 CPU cycles. (The design spec records 37500 as a quarter-
+frame scheduler tick option [S]; both are configurable here.) The RTC
+counts one second per 7.5M cycles [C].
+"""
+
+import time
+
+from ql.m68k.core import CPU
+from ql.sys.memorymap import MemoryMap, RAM_BASE
+from ql.chips.zx8302 import ZX8302, INT_FRAME, MASK_FRAME
+from ql.chips.zx8301 import ZX8301
+from ql.ipc.ipc8049 import IPC8049
+from ql.sys.keyboard import Keyboard
+
+CPU_HZ = 7_500_000
+FRAME_HZ = 50
+CYCLES_PER_FRAME = CPU_HZ // FRAME_HZ          # 150000 [S] contention: TBD
+
+
+class QLMachine:
+    def __init__(self, contention=1.0):
+        self.zx8302 = ZX8302()
+        self.bus = MemoryMap(self.zx8302)
+        self.cpu = CPU(self.bus)
+        self.zx8301 = ZX8301(self.bus.ram)
+        self.ipc = IPC8049(self.zx8302)
+        self.zx8302.ipc = self.ipc
+        self.zx8302.on_vdctrl = self.zx8301.write_ctrl
+        self.keyboard = Keyboard(self.ipc)
+        self.contention = contention
+        self.frames = 0
+        self._trace = None
+
+    # ------------------------------------------------------------- ROM
+    def load_rom(self, data):
+        if len(data) not in (0x4000, 0xC000):
+            raise ValueError('ROM must be 0x4000 or 0xC000 bytes')
+        self.bus.load_rom(data)
+
+    # ------------------------------------------------------------- run
+    def frame_irq(self):
+        self.zx8302.raise_irq(INT_FRAME)
+
+    def _update_ipl(self):
+        # Real hardware: the ZX8302 asserts the single IPL1 line (level 2)
+        # whenever ANY of its interrupt bits is pending - the pending/mask
+        # bits in $18021 do NOT gate the line (except GAP regeneration).
+        # Minerva's level-2 dispatch reads $18021 to decide which handler
+        # to run. [C: MAME zx8302 trigger_interrupt/ql.cpp ipl1l wiring]
+        active = 2 if self.zx8302.irq_pending else 0
+        self.cpu.pending_ipl = active
+
+    def run_frame(self):
+        """Run one 50Hz frame of CPU cycles, then fire the frame IRQ.
+
+        The frame interrupt is raised AFTER the budget is spent, matching
+        the VSYNC-at-frame-end model; the CPU services it on the first
+        step of the next frame (step() polls pending_ipl before every
+        instruction). The chunked inner loop (1000 cycles at a time) is
+        the hook point for the tracer and lets _update_ipl latch newly
+        asserted device IRQs without a per-instruction callback cost.
+        """
+        budget = int(CYCLES_PER_FRAME * self.contention)
+        self._update_ipl()
+        target = self.cpu.cycles + budget
+        while self.cpu.cycles < target:
+            self.cpu.run(min(1000, target - self.cpu.cycles))
+            if self._trace is not None:
+                self._trace(self.cpu)
+            self._update_ipl()
+        self.frame_irq()
+        self.zx8302.advance(budget, CPU_HZ)
+        self.frames += 1
+        return self.zx8301.render()
+
+    def run(self, frames):
+        for _ in range(frames):
+            self.run_frame()
+
+    def screenshot_ppm(self, path):
+        w, h, fb = self.zx8301.render()
+        with open(path, 'wb') as f:
+            f.write(b'P6\n%d %d\n255\n' % (w, h))
+            f.write(fb)
+
+    # ------------------------------------------------------------- boot
+    def boot(self):
+        if not self.bus.rom_loaded:
+            raise RuntimeError(
+                'No ROM loaded. Place your QL ROM at roms/ql_jm.rom '
+                '(never committed to git) - see roms/ROM_README.md')
+        self.cpu.reset()
+        self.zx8302.set_rtc_from_host()
