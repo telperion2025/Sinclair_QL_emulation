@@ -1,1 +1,782 @@
-{"path":"/home/user/ql_repo/ql/tests/test_m68k_core.py","content":"\"\"\"Tests for the 68008 core (ql.m68k.core). House style: stdlib unittest.\"\"\"\n\nimport unittest\nfrom ql.m68k.core import CPU, BYTE, WORD, LONG\n\n\nclass RAMBus:\n    \"\"\"Flat 1 MB RAM bus; open bus reads 0 (QL house default, per MAME).\"\"\"\n\n    def __init__(self, size=0x100000):\n        self.mem = bytearray(size)\n        self.size = size\n\n    def read8(self, addr):\n        return self.mem[addr] if addr < self.size else 0\n\n    def write8(self, addr, val):\n        if addr < self.size:\n            self.mem[addr] = val & 0xFF\n\n\ndef make_cpu(code, org=0x1000, vectors=None):\n    bus = RAMBus()\n    cpu = CPU(bus)\n    # code is a list of 16-bit words (ints) or ('b', bytes) for byte streams\n    addr = org\n    for item in code:\n        if isinstance(item, tuple):\n            _, data = item\n            bus.mem[addr:addr + len(data)] = data\n            addr += len(data)\n        else:\n            bus.mem[addr] = (item >> 8) & 0xFF\n            bus.mem[addr + 1] = item & 0xFF\n            addr += 2\n    if vectors:\n        for v, target in vectors.items():\n            bus.mem[v * 4] = (target >> 24) & 0xFF\n            bus.mem[v * 4 + 1] = (target >> 16) & 0xFF\n            bus.mem[v * 4 + 2] = (target >> 8) & 0xFF\n            bus.mem[v * 4 + 3] = target & 0xFF\n    cpu.pc = org\n    cpu.a[7] = 0x80000\n    return cpu, bus\n\n\nclass TestMove(unittest.TestCase):\n\n    def test_move_byte(self):\n        # move.b #$12, d0 ; move.b d0, $2000\n        cpu, bus = make_cpu([0x123C, ('b', b'\\x12'), 0x11C0 | 0x38, 0x2000])\n        # simpler: use immediate EA (mode 7 reg 4): 0x103C <imm>, then move.b d0,(abs.w)\n        cpu, bus = make_cpu([\n            0x103C, 0x0012,          # move.b #$12,d0\n            0x11C0, 0x2000,          # move.b d0,$2000\n        ])\n        cpu.step(); cpu.step()\n        self.assertEqual(cpu.d[0], 0x12)\n        self.assertEqual(bus.mem[0x2000], 0x12)\n\n    def test_move_word_reg(self):\n        cpu, _ = make_cpu([0x3C00])            # move.w d0,d6? d0->d6: 3C00 = move.w d0,d6\n        cpu.d[0] = 0xBEEF\n        cpu.step()\n        self.assertEqual(cpu.d[6] & 0xFFFF, 0xBEEF)\n\n    def test_move_long(self):\n        cpu, bus = make_cpu([\n            0x203C, 0x1234, 0x5678,   # move.l #$12345678,d0\n            0x21C0, 0x2000,           # move.l d0,$2000 (abs.w)\n        ])\n        cpu.step(); cpu.step()\n        self.assertEqual(cpu.d[0], 0x12345678)\n        self.assertEqual(bus.mem[0x2000:0x2004], b'\\x12\\x34\\x56\\x78')\n\n    def test_movea(self):\n        # move.w #$1234,a0: opcode = 0x3000 | (0<<9) | (1<<6) | (7<<3) | 4 = 0x307C\n        cpu, _ = make_cpu([0x307C, 0x1234])\n        cpu.step()\n        self.assertEqual(cpu.a[0], 0x1234)\n\n    def test_movea_signextend(self):\n        cpu, _ = make_cpu([0x307C, 0x8000])   # move.w #$8000,a0\n        cpu.step()\n        self.assertEqual(cpu.a[0], 0xFFFF8000)\n\n    def test_moveq(self):\n        cpu, _ = make_cpu([0x7024])           # moveq #$24,d0\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0x24)\n        self.assertEqual(cpu.z, 0)\n        cpu2, _ = make_cpu([0x7080])          # moveq #$-128,d0\n        cpu2.step()\n        self.assertEqual(cpu2.d[0], 0xFFFFFF80)\n\n    def test_move_indirect_predec(self):\n        cpu, bus = make_cpu([\n            0x103C, 0x00AA,          # move.b #$AA,d0\n            0x1080,                   # move.b d0,(a0)  (a0=0x2000)\n            0x1010,                   # move.b (a0),d0 -> reuse\n        ])\n        cpu.a[0] = 0x2000\n        cpu.step(); cpu.step()\n        self.assertEqual(bus.mem[0x2000], 0xAA)\n        cpu.a[0] = 0x2000\n        cpu.d[0] = 0\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0xAA)\n\n    def test_move_postinc(self):\n        cpu, _ = make_cpu([0x1018])           # move.b (a0)+,d0\n        cpu.a[0] = 0x2000\n        cpu.step()\n        self.assertEqual(cpu.a[0], 0x2001)\n\n    def test_move_disp(self):\n        cpu, bus = make_cpu([0x3028, 0x0010])  # move.w $10(a0),d0\n        cpu.a[0] = 0x2000\n        bus.mem[0x2010] = 0x12\n        bus.mem[0x2011] = 0x34\n        cpu.step()\n        self.assertEqual(cpu.d[0] & 0xFFFF, 0x1234)\n\n\nclass TestALU(unittest.TestCase):\n\n    def test_add_w_flags(self):\n        cpu, _ = make_cpu([0x303C, 0x0001])   # add.w #$1,d0? encode add.w imm,d0\n        # add.w #$0001,d0 = 0x0640? ADDI: 0x06ss mmmrrr with ss=10(W): 0x0640 000rrr\n        # src imm mode 7 reg 4: 0x067C? no: 0x06 ss 111 100 -> 0x0678+? use simple:\n        # addi.w #$7FFF,d0: 0x0678 7FFF? ADDI.W #x,D0 = 0x0678\n        cpu, _ = make_cpu([0x0640, 0x7FFF])   # addi.w #$7fff,d0\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0x7FFF)\n        self.assertEqual((cpu.n, cpu.z, cpu.v, cpu.c), (0, 0, 0, 0))\n        cpu2, _ = make_cpu([0x0640, 0x0001])\n        cpu2.d[0] = 0x7FFF\n        cpu2.step()\n        self.assertEqual(cpu2.d[0], 0x8000)\n        self.assertEqual((cpu2.n, cpu2.v, cpu2.c), (1, 1, 0))\n\n    def test_sub_flags_borrow(self):\n        cpu, _ = make_cpu([0x0440, 0x0001])   # subi.w #1,d0\n        cpu.d[0] = 0\n        cpu.step()\n        self.assertEqual(cpu.d[0] & 0xFFFF, 0xFFFF)\n        self.assertEqual((cpu.c, cpu.v), (1, 0))  # same-sign operands: no V\n\n    def test_cmp_sets_flags_no_write(self):\n        cpu, _ = make_cpu([0x0C40, 0x0005])   # cmpi.w #5,d0\n        cpu.d[0] = 5\n        cpu.step()\n        self.assertEqual(cpu.z, 1)\n        self.assertEqual(cpu.d[0], 5)\n\n    def test_and_or_eor(self):\n        cpu, _ = make_cpu([0x0240, 0x00F0])   # andi.w #$f0,d0\n        cpu.d[0] = 0xFF\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0xF0)\n        cpu, _ = make_cpu([0x0040, 0x000F])   # ori.w #$0f,d0\n        cpu.d[0] = 0xF0\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0xFF)\n        cpu, _ = make_cpu([0x0A40, 0x00FF])   # eori.w #$ff,d0\n        cpu.d[0] = 0x0F\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0xF0)\n\n    def test_add_register(self):\n        cpu, _ = make_cpu([0xD081])           # add.w d1,d0\n        cpu.d[0] = 5\n        cpu.d[1] = 7\n        cpu.step()\n        self.assertEqual(cpu.d[0], 12)\n\n    def test_adda(self):\n        cpu, _ = make_cpu([0xD1C0])           # adda.l d0,a0\n        cpu.d[0] = 0x10\n        cpu.a[0] = 0x2000\n        cpu.step()\n        self.assertEqual(cpu.a[0], 0x2010)\n\n    def test_addq_subq(self):\n        cpu, _ = make_cpu([0x5808])           # addq.l #4,a0\n        cpu.a[0] = 0x2000\n        cpu.step()\n        self.assertEqual(cpu.a[0], 0x2004)\n        cpu, _ = make_cpu([0x5140])           # subq.w #8,d0\n        cpu.d[0] = 0x20\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0x18)\n\n    def test_neg_clr(self):\n        cpu, _ = make_cpu([0x4240])           # clr.w d0\n        cpu.d[0] = 0xFFFF\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0)\n        cpu, _ = make_cpu([0x4440])           # neg.w d0\n        cpu.d[0] = 5\n        cpu.step()\n        self.assertEqual(cpu.d[0] & 0xFFFF, 0xFFFB)\n\n    def test_tst(self):\n        cpu, _ = make_cpu([0x4A40])           # tst.w d0\n        cpu.d[0] = 0\n        cpu.step()\n        self.assertEqual(cpu.z, 1)\n\n    def test_lea_pea(self):\n        cpu, _ = make_cpu([0x41E8, 0x0004])   # lea 4(a0),a0\n        cpu.a[0] = 0x2000\n        cpu.step()\n        self.assertEqual(cpu.a[0], 0x2004)\n        cpu, bus = make_cpu([0x4878, 0x2000])  # pea $2000 (abs.w)\n        cpu.a[7] = 0x80000\n        cpu.step()\n        self.assertEqual(cpu.rd32(0x7FFFC), 0x2000)\n\n\nclass TestBranch(unittest.TestCase):\n\n    def test_bra_bsr_rts(self):\n        cpu, _ = make_cpu([0x60FE])           # bra . (loop)\n        pc = cpu.pc\n        cpu.step()\n        self.assertEqual(cpu.pc, pc)\n\n    def test_bcc_taken_not_taken(self):\n        cpu, _ = make_cpu([0x6704])           # beq +4 (z=0: not taken)\n        pc0 = cpu.pc\n        cpu.step()\n        self.assertEqual(cpu.pc, pc0 + 2)     # pc advances past opcode word\n        cpu, _ = make_cpu([0x66FE])           # bne . -> taken when z=0\n        pc = cpu.pc\n        cpu.step()\n        self.assertEqual(cpu.pc, pc)\n        cpu, _ = make_cpu([0x6602])           # bne +2\n        pc0 = cpu.pc\n        cpu.step()\n        self.assertEqual(cpu.pc, pc0 + 4)\n\n    def test_bsr_rts(self):\n        # bsr +4 ; nop ; nop ; rts\n        cpu, _ = make_cpu([0x6104, 0x4E71, 0x4E71, 0x4E75])\n        pc0 = cpu.pc\n        cpu.step()                            # bsr -> pc = pc0+6, push pc0+2\n        self.assertEqual(cpu.pc, pc0 + 6)\n        self.assertEqual(cpu.rd32(0x7FFFC), pc0 + 2)\n        cpu.step()                            # rts\n        self.assertEqual(cpu.pc, pc0 + 2)\n\n    def test_dbcc(self):\n        # DBcc displacement is relative to the EXTENSION WORD address\n        # (not the following instruction as for Bcc), so a self-loop\n        # \"dbf d0,*\" encodes FFFE - the idiom used by the ROMs' delay\n        # loops (JM TIMER3, Minerva $42C).\n        cpu, _ = make_cpu([0x51C8, 0xFFFE])   # dbf d0,self\n        cpu.d[0] = 2\n        pc0 = cpu.pc\n        cpu.step()\n        self.assertEqual(cpu.pc, pc0)          # branch back to loop start\n        self.assertEqual(cpu.d[0] & 0xFFFF, 1)\n\n    def test_scc(self):\n        cpu, _ = make_cpu([0x57C0])           # seq d0\n        cpu.z = 1\n        cpu.step()\n        self.assertEqual(cpu.d[0] & 0xFF, 0xFF)\n        cpu, _ = make_cpu([0x57C0])\n        cpu.z = 0\n        cpu.step()\n        self.assertEqual(cpu.d[0] & 0xFF, 0)\n\n\nclass TestMulDiv(unittest.TestCase):\n\n    def test_mulu_muls(self):\n        cpu, _ = make_cpu([0xC0C1])           # mulu.w d1,d0\n        cpu.d[0] = 100\n        cpu.d[1] = 200\n        cpu.step()\n        self.assertEqual(cpu.d[0], 20000)\n        cpu, _ = make_cpu([0xC1C1])           # muls.w d1,d0\n        cpu.d[0] = 0xFFFB                     # -5\n        cpu.d[1] = 4\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0xFFFFFFEC)  # -20\n\n    def test_divu_divs(self):\n        cpu, _ = make_cpu([0x80C1])           # divu.w d1,d0\n        cpu.d[0] = 100\n        cpu.d[1] = 7\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0x0002000E)  # q=14, r=2\n\n    def test_divzero_traps(self):\n        cpu, bus = make_cpu([0x80C1], vectors={5: 0x3000})\n        cpu.d[1] = 0\n        cpu.step()\n        self.assertEqual(cpu.pc, 0x3000)\n\n\nclass TestException(unittest.TestCase):\n\n    def test_illegal(self):\n        cpu, _ = make_cpu([0x4AFC], vectors={4: 0x3000})\n        cpu.step()\n        self.assertEqual(cpu.pc, 0x3000)\n        self.assertEqual(cpu.s, 1)\n\n    def test_privilege(self):\n        # move sr,d0 (0x40C0) from user mode traps\n        cpu, _ = make_cpu([0x40C0], vectors={8: 0x3000})\n        cpu.s = 0\n        cpu.step()\n        self.assertEqual(cpu.pc, 0x3000)\n\n    def test_trap(self):\n        cpu, _ = make_cpu([0x4E41], vectors={33: 0x3000})  # trap #1\n        cpu.step()\n        self.assertEqual(cpu.pc, 0x3000)\n\n    def test_lineA(self):\n        cpu, _ = make_cpu([0xA000], vectors={10: 0x3000})\n        cpu.step()\n        self.assertEqual(cpu.pc, 0x3000)\n\n    def test_interrupt_autovector(self):\n        cpu, _ = make_cpu([0x4E71], vectors={26: 0x3000})  # level 2 -> vec 26\n        cpu.pending_ipl = 2\n        cpu.ipl_mask = 0\n        # level 2 -> vector 26\n        cpu.bus.mem[26 * 4:26 * 4 + 4] = bytes([0, 0, 0x30, 0x00])\n        cpu.step()\n        self.assertEqual(cpu.pc, 0x3000)\n        self.assertEqual((cpu.sr >> 8) & 7, 2)  # mask raised to IRQ level\n\n    def test_stop_wakes_on_interrupt(self):\n        # Regression: STOP must wake when a level above the SR mask arrives.\n        cpu, _ = make_cpu([0x4E72, 0x0000, 0x4E71], vectors={26: 0x3000})\n        cpu.step()\n        self.assertTrue(cpu.stopped)\n        cpu.pending_ipl = 2\n        cpu.ipl_mask = 0\n        cpu.step()\n        self.assertFalse(cpu.stopped)\n        self.assertEqual(cpu.pc, 0x3000)\n\n    def test_link_negative_displacement(self):\n        # Regression: LINK used to ignore its extension word (always -4)\n        # and apply the wrong sign.\n        cpu, _ = make_cpu([0x4E50, 0xFFF8])     # link a0,#-8\n        cpu.a[0] = 0x5000\n        sp0 = cpu.a[7]\n        cpu.step()\n        self.assertEqual(cpu.a[0], sp0 - 4)     # a0 = sp after pushing old a0\n        self.assertEqual(cpu.a[7], sp0 - 12)   # sp - 4 (push) - 8 (frame)\n\n    def test_a7_byte_postinc_steps_two(self):\n        # Regression: (a7)+ on byte size must keep SP word-aligned.\n        cpu, _ = make_cpu([0x101F])             # move.b (a7)+,d0\n        cpu.a[7] = 0x80000\n        cpu.step()\n        self.assertEqual(cpu.a[7], 0x80002)\n\n    def test_address_error(self):\n        from ql.m68k.core import AddressError\n        cpu, _ = make_cpu([0x1010])           # move.b (a0),d0 is byte ok\n        cpu.a[0] = 0x2000\n        cpu.step()                            # fine\n        cpu2, _ = make_cpu([0x3010])          # move.w (a0),d0 with odd a0\n        cpu2.a[0] = 0x2001\n        pc0 = cpu2.pc\n        cpu2.step()\n        self.assertEqual(cpu2.pc, cpu2.rd32(0x0C))  # vector 3 handler\n        # frame layout: [a7]=SR, [a7+2..5]=faulting PC\n        self.assertEqual(cpu2.rd32((cpu2.a[7] + 2) & 0xFFFFFFFF), pc0)\n\n\nclass TestMisc(unittest.TestCase):\n\n    def test_swap_ext(self):\n        cpu, _ = make_cpu([0x4840])           # swap d0\n        cpu.d[0] = 0x12345678\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0x56781234)\n        cpu, _ = make_cpu([0x4880])           # ext.w d0\n        cpu.d[0] = 0x80\n        cpu.step()\n        self.assertEqual(cpu.d[0] & 0xFFFF, 0xFF80)\n        cpu, _ = make_cpu([0x48C0])           # ext.l d0\n        cpu.d[0] = 0x8000\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0xFFFF8000)\n\n    def test_exg(self):\n        cpu, _ = make_cpu([0xC141])           # exg d0,d1\n        cpu.d[0], cpu.d[1] = 1, 2\n        cpu.step()\n        self.assertEqual((cpu.d[0], cpu.d[1]), (2, 1))\n        cpu, _ = make_cpu([0xC149])           # exg a0,a1\n        cpu.a[0], cpu.a[1] = 5, 6\n        cpu.step()\n        self.assertEqual((cpu.a[0], cpu.a[1]), (6, 5))\n\n    def test_movem(self):\n        cpu, bus = make_cpu([0x48E7, 0xFFFE])  # movem.l d0-d7/a0-a6,-(sp)\n        vals = list(range(15))\n        for i in range(8):\n            cpu.d[i] = vals[i]\n        for i in range(7):\n            cpu.a[i] = vals[8 + i]\n        sp0 = cpu.a[7]\n        cpu.step()\n        self.assertEqual(cpu.a[7], sp0 - 60)\n        # pop them back with movem.l (sp)+,d0-d7/a0-a6 = 0x4CDF 7FFF\n        bus.mem[cpu.pc] = 0x4C\n        bus.mem[cpu.pc + 1] = 0xDF\n        bus.mem[cpu.pc + 2] = 0x7F\n        bus.mem[cpu.pc + 3] = 0xFF\n        for i in range(8):\n            cpu.d[i] = 0\n        for i in range(7):\n            cpu.a[i] = 0\n        cpu.step()\n        for i in range(8):\n            self.assertEqual(cpu.d[i], vals[i], f'D{i}')\n        for i in range(7):\n            self.assertEqual(cpu.a[i], vals[8 + i], f'A{i}')\n\n    def test_movem_predecrement_mask_reversed(self):\n        # [C] ROM evidence, Minerva mt_trap: entry pushes 48E7 0106\n        # (= movem.l d7/a5-a6,-(sp), mask bit-reversed), exit pops\n        # 4CDF 6080 (= movem.l (sp)+,d7/a5-a6). Decoding 0106 with the\n        # normal layout pushed D1/D2/A0 instead and the exit loaded A5\n        # with stale D2 (the RAM-test pattern 0x4C024C02).\n        cpu, bus = make_cpu([0x48E7, 0x0106])   # movem.l d7/a5-a6,-(sp)\n        cpu.d[7] = 0x11111111\n        cpu.a[5] = 0x00040000\n        cpu.a[6] = 0x0002846E\n        sp0 = cpu.a[7]\n        cpu.step()\n        self.assertEqual(cpu.a[7], sp0 - 12)\n        def rd32(a):\n            return (bus.read8(a) << 24) | (bus.read8(a + 1) << 16) | \\\n                   (bus.read8(a + 2) << 8) | bus.read8(a + 3)\n        self.assertEqual(rd32(sp0 - 12), 0x11111111)  # D7 lowest\n        self.assertEqual(rd32(sp0 - 8), 0x00040000)   # A5\n        self.assertEqual(rd32(sp0 - 4), 0x0002846E)   # A6 highest\n        # pop with the matching 4CDF 6080\n        bus.mem[cpu.pc] = 0x4C\n        bus.mem[cpu.pc + 1] = 0xDF\n        bus.mem[cpu.pc + 2] = 0x60\n        bus.mem[cpu.pc + 3] = 0x80\n        cpu.d[7] = cpu.a[5] = cpu.a[6] = 0\n        cpu.step()\n        self.assertEqual(cpu.d[7], 0x11111111)\n        self.assertEqual(cpu.a[5], 0x00040000)\n        self.assertEqual(cpu.a[6], 0x0002846E)\n        self.assertEqual(cpu.a[7], sp0)\n\n    def test_movem_predecrement_load_reversed(self):\n        # -(An) LOAD also uses the reversed mask: 4CE0 0106 with A0\n        # pointing past the block restores A6/A5/D7 from high to low.\n        cpu, bus = make_cpu([0x4CE0, 0x0106])   # movem.l -(a0),d7/a5/a6\n        base = 0x20000\n        def wr32(a, v):\n            bus.mem[a] = (v >> 24) & 0xFF\n            bus.mem[a + 1] = (v >> 16) & 0xFF\n            bus.mem[a + 2] = (v >> 8) & 0xFF\n            bus.mem[a + 3] = v & 0xFF\n        wr32(base, 0x11111111)                # D7, lowest\n        wr32(base + 4, 0x00040000)            # A5\n        wr32(base + 8, 0x0002846E)            # A6, highest\n        cpu.a[0] = base + 12                   # one past the block\n        cpu.step()\n        self.assertEqual(cpu.d[7], 0x11111111)\n        self.assertEqual(cpu.a[5], 0x00040000)\n        self.assertEqual(cpu.a[6], 0x0002846E)\n        self.assertEqual(cpu.a[0], base)\n\n    def test_move_to_absolute_long(self):\n        # [C] ROM evidence: Minerva ss_int2 interrupt exit, 13C7 0001 8021\n        # = move.b d7,($18021).L (ZX8302 acknowledge). Absolute .L is a\n        # legal MOVE destination; only PC-relative and immediate are not.\n        cpu, bus = make_cpu([0x13C7, 0x0001, 0x8021, 0x4E71], org=0x20000)\n        cpu.d[7] = 0x10\n        cpu.step()\n        self.assertEqual(cpu.pc, 0x20006)\n        self.assertEqual(bus.mem[0x18021], 0x10)\n        # and the .W form, also a legal destination (positive 16-bit ext)\n        cpu, bus = make_cpu([0x11C7, 0x2000, 0x4E71], org=0x20000)\n        cpu.d[7] = 0x20\n        cpu.step()\n        self.assertEqual(bus.mem[0x2000], 0x20)\n        # sign-extended negative absolute.W also lands correctly\n        cpu, bus = make_cpu([0x11C7, 0x8021, 0x4E71], org=0x20000)\n        cpu.d[7] = 0x21\n        cpu.step()\n        self.assertEqual(bus.mem[0xF8021], 0x21)\n\n    def test_move_to_immediate_is_illegal(self):\n        # reg 4 = immediate as destination: illegal, raises vector 4.\n        # opcode 19C7 = move.b d7,(#$....) - dm=7, dr=4 (immediate dest)\n        cpu, bus = make_cpu([0x19C7, 0x1234, 0x4E71], org=0x20000)\n        bus.mem[0x10:0x14] = b'\\x00\\x00\\x20\\x10'   # vector 4 -> 0x2010\n        cpu.step()\n        self.assertEqual(cpu.pc, 0x2010)\n        # PC-relative destination (reg 2) also illegal: 15C7 = move.b d7,(d16,PC)\n        cpu, bus = make_cpu([0x15C7, 0x0004, 0x4E71], org=0x20000)\n        bus.mem[0x10:0x14] = b'\\x00\\x00\\x20\\x10'\n        cpu.step()\n        self.assertEqual(cpu.pc, 0x2010)\n\n    def test_link_unlk(self):\n        cpu, _ = make_cpu([0x4E50, 0xFFFC])  # link a0,#-4\n        cpu.a[0] = 0x5000\n        sp0 = cpu.a[7]\n        cpu.step()\n        self.assertEqual(cpu.a[7], sp0 - 8)\n        self.assertEqual(cpu.a[0], sp0 - 4)\n        cpu, _ = make_cpu([0x4E58])           # unlk a0\n        cpu.a[0] = 0x70000\n        cpu.a[7] = 0x70000\n        cpu.bus.mem[0x70000:0x70004] = b'\\x00\\x00\\x80\\x00'\n        cpu.step()\n        self.assertEqual(cpu.a[0], 0x8000)\n        self.assertEqual(cpu.a[7], 0x70004)\n\n    def test_move_usp(self):\n        cpu, _ = make_cpu([0x4E61])           # move a1,usp\n        cpu.a[1] = 0x1234\n        cpu.step()\n        self.assertEqual(cpu.usp, 0x1234)\n        cpu, _ = make_cpu([0x4E69])           # move usp,a1\n        cpu.usp = 0xABCD\n        cpu.step()\n        self.assertEqual(cpu.a[1], 0xABCD)\n\n    def test_stop_and_rte(self):\n        cpu, _ = make_cpu([0x4E72, 0x0700])   # stop #$0700\n        cpu.step()\n        self.assertTrue(cpu.stopped)\n        cpu.stopped = False\n        cpu.s = 1\n        cpu.a[7] = 0x80000\n        cpu.push32(0x2000)                    # return PC\n        cpu.push16(0x0000)                    # SR: supervisor clear -> user\n        cpu.bus.mem[0x1000] = 0x4E\n        cpu.bus.mem[0x1001] = 0x73            # rte\n        cpu.pc = 0x1000\n        cpu.step()\n        self.assertEqual(cpu.pc, 0x2000)\n        self.assertEqual(cpu.s, 0)\n\n    def test_abcd_sbcd(self):\n        cpu, _ = make_cpu([0xC101])           # abcd d1,d0\n        cpu.d[0] = 0x25\n        cpu.d[1] = 0x17\n        cpu.x = 0\n        cpu.step()\n        self.assertEqual(cpu.d[0] & 0xFF, 0x42)\n        cpu, _ = make_cpu([0x8101])           # sbcd d1,d0\n        cpu.d[0] = 0x42\n        cpu.d[1] = 0x17\n        cpu.step()\n        self.assertEqual(cpu.d[0] & 0xFF, 0x25)\n\n    def test_addx_subx(self):\n        cpu, _ = make_cpu([0xD180])           # addx.l d0,d0\n        cpu.d[0] = 5\n        cpu.x = 1\n        cpu.step()\n        self.assertEqual(cpu.d[0], 11)\n        cpu, _ = make_cpu([0x9181])           # subx.l d1,d0\n        cpu.d[0] = 11\n        cpu.d[1] = 5\n        cpu.x = 1\n        cpu.step()\n        self.assertEqual(cpu.d[0], 5)\n\n    def test_addx_memory_form_is_mode_1(self):\n        \"\"\"ADDX/SUBX memory form is mode 001 (An direct, repurposed);\n        mode 100 is the legal ADD.L Dn,-(An). ROM evidence: Minerva\n        1.98a1 $42C2 = DFA1 = ADD.L D7,-(A1) must NOT touch A7.\"\"\"\n        cpu, bus = make_cpu([0xDFA1])         # add.l d7,-(a1)\n        cpu.a[7] = 0x800\n        cpu.a[1] = 0x500\n        cpu.d[7] = 0x10\n        bus.mem[0x4FC:0x500] = b'\\x00\\x00\\x01\\x00'\n        cpu.step()\n        self.assertEqual(cpu.a[7], 0x800)      # supervisor stack untouched\n        self.assertEqual(cpu.a[1], 0x4FC)\n        self.assertEqual(int.from_bytes(bus.mem[0x4FC:0x500], 'big'),\n                         0x110)\n        cpu, _ = make_cpu([0xD589])            # addx.l -(a1),-(a2)\n        cpu.a[1] = 0x500\n        cpu.a[2] = 0x400\n        cpu.x = 0\n        cpu.d[1] = 0\n        cpu.d[2] = 0\n        cpu.step()\n        self.assertEqual((cpu.a[1], cpu.a[2]), (0x4FC, 0x3FC))\n\n    def test_shifts(self):\n        cpu, _ = make_cpu([0xE388])           # lsl.l #1,d0\n        cpu.d[0] = 5\n        cpu.step()\n        self.assertEqual(cpu.d[0], 10)\n        cpu, _ = make_cpu([0xE288])           # lsr.l #1,d0\n        cpu.d[0] = 10\n        cpu.step()\n        self.assertEqual(cpu.d[0], 5)\n        cpu, _ = make_cpu([0xE398])           # rol.l #1,d0\n        cpu.d[0] = 0x80000001\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0x00000003)\n        cpu, _ = make_cpu([0xE280])           # asr.l #1,d0\n        cpu.d[0] = 0x80000000\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0xC0000000)\n\n    def test_bitops(self):\n        cpu, _ = make_cpu([0x0800, 0x0400, 0x0000])  # btst #4,d0\n        cpu.d[0] = 0x10\n        cpu.step()\n        self.assertEqual(cpu.z, 0)\n        cpu, _ = make_cpu([0x0840, 0x0400, 0x0000])  # bchg #4,d0\n        cpu.d[0] = 0x10\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0)\n        cpu, _ = make_cpu([0x0880, 0x0400, 0x0000])  # bclr #4,d0\n        cpu.d[0] = 0x10\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0)\n        cpu, _ = make_cpu([0x08C0, 0x0400, 0x0000])  # bset #4,d0\n        cpu.d[0] = 0\n        cpu.step()\n        self.assertEqual(cpu.d[0], 0x10)\n\n    def test_ori_to_ccr(self):\n        cpu, _ = make_cpu([0x003C, 0x001F])   # ori.b #$1f,ccr\n        cpu.step()\n        self.assertEqual(cpu.ccr, 0x1F)\n\n    def test_movep(self):\n        cpu, bus = make_cpu([0x0108, 0x0000])  # movep.w (0,a0),d0\n        cpu.a[0] = 0x2000\n        bus.mem[0x2000] = 0x12\n        bus.mem[0x2002] = 0x34\n        cpu.step()\n        self.assertEqual(cpu.d[0] & 0xFFFF, 0x1234)\n\n    def test_cmpm(self):\n        cpu, bus = make_cpu([0xB109])         # cmpm.b (a0)+,(a1)+\n        cpu.a[0] = 0x2000\n        cpu.a[1] = 0x3000\n        bus.mem[0x2000] = 5\n        bus.mem[0x3000] = 5\n        cpu.step()\n        self.assertEqual(cpu.z, 1)\n        self.assertEqual((cpu.a[0], cpu.a[1]), (0x2001, 0x3001))\n\n    def test_reset_vectors(self):\n        cpu, bus = make_cpu([])\n        bus.mem[0x00:0x04] = b'\\x00\\x08\\x00\\x00'\n        bus.mem[0x04:0x08] = b'\\x00\\x01\\x00\\x00'\n        cpu.reset()\n        self.assertEqual(cpu.a[7], 0x80000)\n        self.assertEqual(cpu.pc, 0x10000)\n\n    def test_cycles_counted(self):\n        cpu, _ = make_cpu([0x4E71])           # nop: opcode fetch = 2 bytes\n        c0 = cpu.cycles\n        cpu.step()\n        self.assertEqual(cpu.cycles - c0, 2)\n\n    def test_lsl_carry_is_last_bit_out(self):\n        # Core bug 14: C must be the last bit shifted out, not the\n        # result's sign bit. Minerva int2 dispatch: LSL.B #4,D7 on the\n        # $18021 pending value 0x08 -> 0x80, C = bit 4 of 0x08 = 0.\n        from ql.m68k.core import BYTE\n        cpu, _ = make_cpu([])\n        r = cpu._shift_do('LSL', 0x08, 4, BYTE)\n        self.assertEqual(r, 0x80)\n        self.assertEqual(cpu.c, 0)          # bit shifted out of bit 4\n        r = cpu._shift_do('LSL', 0x10, 4, BYTE)\n        self.assertEqual(r, 0x00)\n        self.assertEqual(cpu.c, 1)          # bit 4 shifted out\n\n    def test_asl_carry_and_overflow(self):\n        from ql.m68k.core import BYTE\n        cpu, _ = make_cpu([])\n        r = cpu._shift_do('ASL', 0x40, 1, BYTE)\n        self.assertEqual(r, 0x80)\n        self.assertEqual(cpu.c, 0)\n        self.assertEqual(cpu.v, 1)         # sign changed 0 -> 1\n        r = cpu._shift_do('ASL', 0xC0, 1, BYTE)\n        self.assertEqual(r, 0x80)\n        self.assertEqual(cpu.c, 1)          # last bit out = bit 7\n        self.assertEqual(cpu.v, 0)         # sign stayed 1\n\n    def test_rol_ror_leave_x_alone(self):\n        # Core bug 15: only the ROX family modifies X. Minerva ii_drive\n        # verlp counts its nine I2C validate iterations through X.\n        from ql.m68k.core import BYTE\n        cpu, _ = make_cpu([])\n        cpu.x = 0\n        cpu._shift_do('ROL', 0x80, 1, BYTE)\n        self.assertEqual(cpu.c, 1)          # bit 7 rotated out\n        self.assertEqual(cpu.x, 0)          # untouched\n        cpu.x = 1\n        cpu._shift_do('ROR', 0x01, 1, BYTE)\n        self.assertEqual(cpu.c, 1)\n        self.assertEqual(cpu.x, 1)          # untouched\n\n    def test_roxr_multi_bit(self):\n        # ROXR.B #2 of 0x00 with X=1: 9-bit rotate right twice gives\n        # 0x40 with C = X = 0 (the old X leaves through the byte).\n        from ql.m68k.core import BYTE\n        cpu, _ = make_cpu([])\n        cpu.x = 1\n        r = cpu._shift_do('ROXR', 0x00, 2, BYTE)\n        self.assertEqual(r, 0x40)\n        self.assertEqual(cpu.c, 0)\n        self.assertEqual(cpu.x, 0)\n        cpu.x = 0\n        r = cpu._shift_do('ROXR', 0x01, 1, BYTE)\n        self.assertEqual(r, 0x00)          # X wraps into bit 7\n        self.assertEqual(cpu.c, 1)\n        self.assertEqual(cpu.x, 1)\n\n\nif __name__ == '__main__':\n    unittest.main()\n","file_size_bytes":26478,"returned_bytes":26478,"offset":0,"lines_read":736,"was_truncated":false,"total_lines":736,"next_offset":null}
+"""Tests for the 68008 core (ql.m68k.core). House style: stdlib unittest."""
+
+import unittest
+from ql.m68k.core import CPU, BYTE, WORD, LONG
+
+
+class RAMBus:
+    """Flat 1 MB RAM bus; open bus reads 0 (QL house default, per MAME)."""
+
+    def __init__(self, size=0x100000):
+        self.mem = bytearray(size)
+        self.size = size
+
+    def read8(self, addr):
+        return self.mem[addr] if addr < self.size else 0
+
+    def write8(self, addr, val):
+        if addr < self.size:
+            self.mem[addr] = val & 0xFF
+
+
+def make_cpu(code, org=0x1000, vectors=None):
+    bus = RAMBus()
+    cpu = CPU(bus)
+    # code is a list of 16-bit words (ints) or ('b', bytes) for byte streams
+    addr = org
+    for item in code:
+        if isinstance(item, tuple):
+            _, data = item
+            bus.mem[addr:addr + len(data)] = data
+            addr += len(data)
+        else:
+            bus.mem[addr] = (item >> 8) & 0xFF
+            bus.mem[addr + 1] = item & 0xFF
+            addr += 2
+    if vectors:
+        for v, target in vectors.items():
+            bus.mem[v * 4] = (target >> 24) & 0xFF
+            bus.mem[v * 4 + 1] = (target >> 16) & 0xFF
+            bus.mem[v * 4 + 2] = (target >> 8) & 0xFF
+            bus.mem[v * 4 + 3] = target & 0xFF
+    cpu.pc = org
+    cpu.a[7] = 0x80000
+    return cpu, bus
+
+
+class TestMove(unittest.TestCase):
+
+    def test_move_byte(self):
+        # move.b #$12, d0 ; move.b d0, $2000
+        cpu, bus = make_cpu([0x123C, ('b', b'\x12'), 0x11C0 | 0x38, 0x2000])
+        # simpler: use immediate EA (mode 7 reg 4): 0x103C <imm>, then move.b d0,(abs.w)
+        cpu, bus = make_cpu([
+            0x103C, 0x0012,          # move.b #$12,d0
+            0x11C0, 0x2000,          # move.b d0,$2000
+        ])
+        cpu.step(); cpu.step()
+        self.assertEqual(cpu.d[0], 0x12)
+        self.assertEqual(bus.mem[0x2000], 0x12)
+
+    def test_move_word_reg(self):
+        cpu, _ = make_cpu([0x3C00])            # move.w d0,d6? d0->d6: 3C00 = move.w d0,d6
+        cpu.d[0] = 0xBEEF
+        cpu.step()
+        self.assertEqual(cpu.d[6] & 0xFFFF, 0xBEEF)
+
+    def test_move_long(self):
+        cpu, bus = make_cpu([
+            0x203C, 0x1234, 0x5678,   # move.l #$12345678,d0
+            0x21C0, 0x2000,           # move.l d0,$2000 (abs.w)
+        ])
+        cpu.step(); cpu.step()
+        self.assertEqual(cpu.d[0], 0x12345678)
+        self.assertEqual(bus.mem[0x2000:0x2004], b'\x12\x34\x56\x78')
+
+    def test_movea(self):
+        # move.w #$1234,a0: opcode = 0x3000 | (0<<9) | (1<<6) | (7<<3) | 4 = 0x307C
+        cpu, _ = make_cpu([0x307C, 0x1234])
+        cpu.step()
+        self.assertEqual(cpu.a[0], 0x1234)
+
+    def test_movea_signextend(self):
+        cpu, _ = make_cpu([0x307C, 0x8000])   # move.w #$8000,a0
+        cpu.step()
+        self.assertEqual(cpu.a[0], 0xFFFF8000)
+
+    def test_moveq(self):
+        cpu, _ = make_cpu([0x7024])           # moveq #$24,d0
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0x24)
+        self.assertEqual(cpu.z, 0)
+        cpu2, _ = make_cpu([0x7080])          # moveq #$-128,d0
+        cpu2.step()
+        self.assertEqual(cpu2.d[0], 0xFFFFFF80)
+
+    def test_move_indirect_predec(self):
+        cpu, bus = make_cpu([
+            0x103C, 0x00AA,          # move.b #$AA,d0
+            0x1080,                   # move.b d0,(a0)  (a0=0x2000)
+            0x1010,                   # move.b (a0),d0 -> reuse
+        ])
+        cpu.a[0] = 0x2000
+        cpu.step(); cpu.step()
+        self.assertEqual(bus.mem[0x2000], 0xAA)
+        cpu.a[0] = 0x2000
+        cpu.d[0] = 0
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0xAA)
+
+    def test_move_postinc(self):
+        cpu, _ = make_cpu([0x1018])           # move.b (a0)+,d0
+        cpu.a[0] = 0x2000
+        cpu.step()
+        self.assertEqual(cpu.a[0], 0x2001)
+
+    def test_move_disp(self):
+        cpu, bus = make_cpu([0x3028, 0x0010])  # move.w $10(a0),d0
+        cpu.a[0] = 0x2000
+        bus.mem[0x2010] = 0x12
+        bus.mem[0x2011] = 0x34
+        cpu.step()
+        self.assertEqual(cpu.d[0] & 0xFFFF, 0x1234)
+
+
+class TestALU(unittest.TestCase):
+
+    def test_add_w_flags(self):
+        cpu, _ = make_cpu([0x303C, 0x0001])   # add.w #$1,d0? encode add.w imm,d0
+        # add.w #$0001,d0 = 0x0640? ADDI: 0x06ss mmmrrr with ss=10(W): 0x0640 000rrr
+        # src imm mode 7 reg 4: 0x067C? no: 0x06 ss 111 100 -> 0x0678+? use simple:
+        # addi.w #$7FFF,d0: 0x0678 7FFF? ADDI.W #x,D0 = 0x0678
+        cpu, _ = make_cpu([0x0640, 0x7FFF])   # addi.w #$7fff,d0
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0x7FFF)
+        self.assertEqual((cpu.n, cpu.z, cpu.v, cpu.c), (0, 0, 0, 0))
+        cpu2, _ = make_cpu([0x0640, 0x0001])
+        cpu2.d[0] = 0x7FFF
+        cpu2.step()
+        self.assertEqual(cpu2.d[0], 0x8000)
+        self.assertEqual((cpu2.n, cpu2.v, cpu2.c), (1, 1, 0))
+
+    def test_sub_flags_borrow(self):
+        cpu, _ = make_cpu([0x0440, 0x0001])   # subi.w #1,d0
+        cpu.d[0] = 0
+        cpu.step()
+        self.assertEqual(cpu.d[0] & 0xFFFF, 0xFFFF)
+        self.assertEqual((cpu.c, cpu.v), (1, 0))  # same-sign operands: no V
+
+    def test_cmp_sets_flags_no_write(self):
+        cpu, _ = make_cpu([0x0C40, 0x0005])   # cmpi.w #5,d0
+        cpu.d[0] = 5
+        cpu.step()
+        self.assertEqual(cpu.z, 1)
+        self.assertEqual(cpu.d[0], 5)
+
+    def test_and_or_eor(self):
+        cpu, _ = make_cpu([0x0240, 0x00F0])   # andi.w #$f0,d0
+        cpu.d[0] = 0xFF
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0xF0)
+        cpu, _ = make_cpu([0x0040, 0x000F])   # ori.w #$0f,d0
+        cpu.d[0] = 0xF0
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0xFF)
+        cpu, _ = make_cpu([0x0A40, 0x00FF])   # eori.w #$ff,d0
+        cpu.d[0] = 0x0F
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0xF0)
+
+    def test_add_register(self):
+        cpu, _ = make_cpu([0xD081])           # add.w d1,d0
+        cpu.d[0] = 5
+        cpu.d[1] = 7
+        cpu.step()
+        self.assertEqual(cpu.d[0], 12)
+
+    def test_adda(self):
+        cpu, _ = make_cpu([0xD1C0])           # adda.l d0,a0
+        cpu.d[0] = 0x10
+        cpu.a[0] = 0x2000
+        cpu.step()
+        self.assertEqual(cpu.a[0], 0x2010)
+
+    def test_addq_subq(self):
+        cpu, _ = make_cpu([0x5808])           # addq.l #4,a0
+        cpu.a[0] = 0x2000
+        cpu.step()
+        self.assertEqual(cpu.a[0], 0x2004)
+        cpu, _ = make_cpu([0x5140])           # subq.w #8,d0
+        cpu.d[0] = 0x20
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0x18)
+
+    def test_neg_clr(self):
+        cpu, _ = make_cpu([0x4240])           # clr.w d0
+        cpu.d[0] = 0xFFFF
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0)
+        cpu, _ = make_cpu([0x4440])           # neg.w d0
+        cpu.d[0] = 5
+        cpu.step()
+        self.assertEqual(cpu.d[0] & 0xFFFF, 0xFFFB)
+
+    def test_tst(self):
+        cpu, _ = make_cpu([0x4A40])           # tst.w d0
+        cpu.d[0] = 0
+        cpu.step()
+        self.assertEqual(cpu.z, 1)
+
+    def test_lea_pea(self):
+        cpu, _ = make_cpu([0x41E8, 0x0004])   # lea 4(a0),a0
+        cpu.a[0] = 0x2000
+        cpu.step()
+        self.assertEqual(cpu.a[0], 0x2004)
+        cpu, bus = make_cpu([0x4878, 0x2000])  # pea $2000 (abs.w)
+        cpu.a[7] = 0x80000
+        cpu.step()
+        self.assertEqual(cpu.rd32(0x7FFFC), 0x2000)
+
+
+class TestBranch(unittest.TestCase):
+
+    def test_bra_bsr_rts(self):
+        cpu, _ = make_cpu([0x60FE])           # bra . (loop)
+        pc = cpu.pc
+        cpu.step()
+        self.assertEqual(cpu.pc, pc)
+
+    def test_bcc_taken_not_taken(self):
+        cpu, _ = make_cpu([0x6704])           # beq +4 (z=0: not taken)
+        pc0 = cpu.pc
+        cpu.step()
+        self.assertEqual(cpu.pc, pc0 + 2)     # pc advances past opcode word
+        cpu, _ = make_cpu([0x66FE])           # bne . -> taken when z=0
+        pc = cpu.pc
+        cpu.step()
+        self.assertEqual(cpu.pc, pc)
+        cpu, _ = make_cpu([0x6602])           # bne +2
+        pc0 = cpu.pc
+        cpu.step()
+        self.assertEqual(cpu.pc, pc0 + 4)
+
+    def test_bsr_rts(self):
+        # bsr +4 ; nop ; nop ; rts
+        cpu, _ = make_cpu([0x6104, 0x4E71, 0x4E71, 0x4E75])
+        pc0 = cpu.pc
+        cpu.step()                            # bsr -> pc = pc0+6, push pc0+2
+        self.assertEqual(cpu.pc, pc0 + 6)
+        self.assertEqual(cpu.rd32(0x7FFFC), pc0 + 2)
+        cpu.step()                            # rts
+        self.assertEqual(cpu.pc, pc0 + 2)
+
+    def test_dbcc(self):
+        # DBcc displacement is relative to the EXTENSION WORD address
+        # (not the following instruction as for Bcc), so a self-loop
+        # "dbf d0,*" encodes FFFE - the idiom used by the ROMs' delay
+        # loops (JM TIMER3, Minerva $42C).
+        cpu, _ = make_cpu([0x51C8, 0xFFFE])   # dbf d0,self
+        cpu.d[0] = 2
+        pc0 = cpu.pc
+        cpu.step()
+        self.assertEqual(cpu.pc, pc0)          # branch back to loop start
+        self.assertEqual(cpu.d[0] & 0xFFFF, 1)
+
+    def test_scc(self):
+        cpu, _ = make_cpu([0x57C0])           # seq d0
+        cpu.z = 1
+        cpu.step()
+        self.assertEqual(cpu.d[0] & 0xFF, 0xFF)
+        cpu, _ = make_cpu([0x57C0])
+        cpu.z = 0
+        cpu.step()
+        self.assertEqual(cpu.d[0] & 0xFF, 0)
+
+
+class TestMulDiv(unittest.TestCase):
+
+    def test_mulu_muls(self):
+        cpu, _ = make_cpu([0xC0C1])           # mulu.w d1,d0
+        cpu.d[0] = 100
+        cpu.d[1] = 200
+        cpu.step()
+        self.assertEqual(cpu.d[0], 20000)
+        cpu, _ = make_cpu([0xC1C1])           # muls.w d1,d0
+        cpu.d[0] = 0xFFFB                     # -5
+        cpu.d[1] = 4
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0xFFFFFFEC)  # -20
+
+    def test_divu_divs(self):
+        cpu, _ = make_cpu([0x80C1])           # divu.w d1,d0
+        cpu.d[0] = 100
+        cpu.d[1] = 7
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0x0002000E)  # q=14, r=2
+
+    def test_divzero_traps(self):
+        cpu, bus = make_cpu([0x80C1], vectors={5: 0x3000})
+        cpu.d[1] = 0
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+
+
+class TestException(unittest.TestCase):
+
+    def test_illegal(self):
+        cpu, _ = make_cpu([0x4AFC], vectors={4: 0x3000})
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+        self.assertEqual(cpu.s, 1)
+
+    def test_privilege(self):
+        # move sr,d0 (0x40C0) from user mode traps
+        cpu, _ = make_cpu([0x40C0], vectors={8: 0x3000})
+        cpu.s = 0
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+
+    def test_trap(self):
+        cpu, _ = make_cpu([0x4E41], vectors={33: 0x3000})  # trap #1
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+
+    def test_lineA(self):
+        cpu, _ = make_cpu([0xA000], vectors={10: 0x3000})
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+
+    def test_interrupt_autovector(self):
+        cpu, _ = make_cpu([0x4E71], vectors={26: 0x3000})  # level 2 -> vec 26
+        cpu.pending_ipl = 2
+        cpu.ipl_mask = 0
+        # level 2 -> vector 26
+        cpu.bus.mem[26 * 4:26 * 4 + 4] = bytes([0, 0, 0x30, 0x00])
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+        self.assertEqual((cpu.sr >> 8) & 7, 2)  # mask raised to IRQ level
+
+    def test_stop_wakes_on_interrupt(self):
+        # Regression: STOP must wake when a level above the SR mask arrives.
+        cpu, _ = make_cpu([0x4E72, 0x0000, 0x4E71], vectors={26: 0x3000})
+        cpu.step()
+        self.assertTrue(cpu.stopped)
+        cpu.pending_ipl = 2
+        cpu.ipl_mask = 0
+        cpu.step()
+        self.assertFalse(cpu.stopped)
+        self.assertEqual(cpu.pc, 0x3000)
+
+    def test_link_negative_displacement(self):
+        # Regression: LINK used to ignore its extension word (always -4)
+        # and apply the wrong sign.
+        cpu, _ = make_cpu([0x4E50, 0xFFF8])     # link a0,#-8
+        cpu.a[0] = 0x5000
+        sp0 = cpu.a[7]
+        cpu.step()
+        self.assertEqual(cpu.a[0], sp0 - 4)     # a0 = sp after pushing old a0
+        self.assertEqual(cpu.a[7], sp0 - 12)   # sp - 4 (push) - 8 (frame)
+
+    def test_a7_byte_postinc_steps_two(self):
+        # Regression: (a7)+ on byte size must keep SP word-aligned.
+        cpu, _ = make_cpu([0x101F])             # move.b (a7)+,d0
+        cpu.a[7] = 0x80000
+        cpu.step()
+        self.assertEqual(cpu.a[7], 0x80002)
+
+    def test_address_error(self):
+        from ql.m68k.core import AddressError
+        cpu, _ = make_cpu([0x1010])           # move.b (a0),d0 is byte ok
+        cpu.a[0] = 0x2000
+        cpu.step()                            # fine
+        cpu2, _ = make_cpu([0x3010])          # move.w (a0),d0 with odd a0
+        cpu2.a[0] = 0x2001
+        pc0 = cpu2.pc
+        cpu2.step()
+        self.assertEqual(cpu2.pc, cpu2.rd32(0x0C))  # vector 3 handler
+        # frame layout: [a7]=SR, [a7+2..5]=faulting PC
+        self.assertEqual(cpu2.rd32((cpu2.a[7] + 2) & 0xFFFFFFFF), pc0)
+
+
+class TestMisc(unittest.TestCase):
+
+    def test_swap_ext(self):
+        cpu, _ = make_cpu([0x4840])           # swap d0
+        cpu.d[0] = 0x12345678
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0x56781234)
+        cpu, _ = make_cpu([0x4880])           # ext.w d0
+        cpu.d[0] = 0x80
+        cpu.step()
+        self.assertEqual(cpu.d[0] & 0xFFFF, 0xFF80)
+        cpu, _ = make_cpu([0x48C0])           # ext.l d0
+        cpu.d[0] = 0x8000
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0xFFFF8000)
+
+    def test_exg(self):
+        cpu, _ = make_cpu([0xC141])           # exg d0,d1
+        cpu.d[0], cpu.d[1] = 1, 2
+        cpu.step()
+        self.assertEqual((cpu.d[0], cpu.d[1]), (2, 1))
+        cpu, _ = make_cpu([0xC149])           # exg a0,a1
+        cpu.a[0], cpu.a[1] = 5, 6
+        cpu.step()
+        self.assertEqual((cpu.a[0], cpu.a[1]), (6, 5))
+
+    def test_movem(self):
+        cpu, bus = make_cpu([0x48E7, 0xFFFE])  # movem.l d0-d7/a0-a6,-(sp)
+        vals = list(range(15))
+        for i in range(8):
+            cpu.d[i] = vals[i]
+        for i in range(7):
+            cpu.a[i] = vals[8 + i]
+        sp0 = cpu.a[7]
+        cpu.step()
+        self.assertEqual(cpu.a[7], sp0 - 60)
+        # pop them back with movem.l (sp)+,d0-d7/a0-a6 = 0x4CDF 7FFF
+        bus.mem[cpu.pc] = 0x4C
+        bus.mem[cpu.pc + 1] = 0xDF
+        bus.mem[cpu.pc + 2] = 0x7F
+        bus.mem[cpu.pc + 3] = 0xFF
+        for i in range(8):
+            cpu.d[i] = 0
+        for i in range(7):
+            cpu.a[i] = 0
+        cpu.step()
+        for i in range(8):
+            self.assertEqual(cpu.d[i], vals[i], f'D{i}')
+        for i in range(7):
+            self.assertEqual(cpu.a[i], vals[8 + i], f'A{i}')
+
+    def test_movem_predecrement_mask_reversed(self):
+        # [C] ROM evidence, Minerva mt_trap: entry pushes 48E7 0106
+        # (= movem.l d7/a5-a6,-(sp), mask bit-reversed), exit pops
+        # 4CDF 6080 (= movem.l (sp)+,d7/a5-a6). Decoding 0106 with the
+        # normal layout pushed D1/D2/A0 instead and the exit loaded A5
+        # with stale D2 (the RAM-test pattern 0x4C024C02).
+        cpu, bus = make_cpu([0x48E7, 0x0106])   # movem.l d7/a5-a6,-(sp)
+        cpu.d[7] = 0x11111111
+        cpu.a[5] = 0x00040000
+        cpu.a[6] = 0x0002846E
+        sp0 = cpu.a[7]
+        cpu.step()
+        self.assertEqual(cpu.a[7], sp0 - 12)
+        def rd32(a):
+            return (bus.read8(a) << 24) | (bus.read8(a + 1) << 16) | \
+                   (bus.read8(a + 2) << 8) | bus.read8(a + 3)
+        self.assertEqual(rd32(sp0 - 12), 0x11111111)  # D7 lowest
+        self.assertEqual(rd32(sp0 - 8), 0x00040000)   # A5
+        self.assertEqual(rd32(sp0 - 4), 0x0002846E)   # A6 highest
+        # pop with the matching 4CDF 6080
+        bus.mem[cpu.pc] = 0x4C
+        bus.mem[cpu.pc + 1] = 0xDF
+        bus.mem[cpu.pc + 2] = 0x60
+        bus.mem[cpu.pc + 3] = 0x80
+        cpu.d[7] = cpu.a[5] = cpu.a[6] = 0
+        cpu.step()
+        self.assertEqual(cpu.d[7], 0x11111111)
+        self.assertEqual(cpu.a[5], 0x00040000)
+        self.assertEqual(cpu.a[6], 0x0002846E)
+        self.assertEqual(cpu.a[7], sp0)
+
+    def test_movem_predecrement_load_reversed(self):
+        # -(An) LOAD also uses the reversed mask: 4CE0 0106 with A0
+        # pointing past the block restores A6/A5/D7 from high to low.
+        cpu, bus = make_cpu([0x4CE0, 0x0106])   # movem.l -(a0),d7/a5/a6
+        base = 0x20000
+        def wr32(a, v):
+            bus.mem[a] = (v >> 24) & 0xFF
+            bus.mem[a + 1] = (v >> 16) & 0xFF
+            bus.mem[a + 2] = (v >> 8) & 0xFF
+            bus.mem[a + 3] = v & 0xFF
+        wr32(base, 0x11111111)                # D7, lowest
+        wr32(base + 4, 0x00040000)            # A5
+        wr32(base + 8, 0x0002846E)            # A6, highest
+        cpu.a[0] = base + 12                   # one past the block
+        cpu.step()
+        self.assertEqual(cpu.d[7], 0x11111111)
+        self.assertEqual(cpu.a[5], 0x00040000)
+        self.assertEqual(cpu.a[6], 0x0002846E)
+        self.assertEqual(cpu.a[0], base)
+
+    def test_move_to_absolute_long(self):
+        # [C] ROM evidence: Minerva ss_int2 interrupt exit, 13C7 0001 8021
+        # = move.b d7,($18021).L (ZX8302 acknowledge). Absolute .L is a
+        # legal MOVE destination; only PC-relative and immediate are not.
+        cpu, bus = make_cpu([0x13C7, 0x0001, 0x8021, 0x4E71], org=0x20000)
+        cpu.d[7] = 0x10
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x20006)
+        self.assertEqual(bus.mem[0x18021], 0x10)
+        # and the .W form, also a legal destination (positive 16-bit ext)
+        cpu, bus = make_cpu([0x11C7, 0x2000, 0x4E71], org=0x20000)
+        cpu.d[7] = 0x20
+        cpu.step()
+        self.assertEqual(bus.mem[0x2000], 0x20)
+        # sign-extended negative absolute.W also lands correctly
+        cpu, bus = make_cpu([0x11C7, 0x8021, 0x4E71], org=0x20000)
+        cpu.d[7] = 0x21
+        cpu.step()
+        self.assertEqual(bus.mem[0xF8021], 0x21)
+
+    def test_move_to_immediate_is_illegal(self):
+        # reg 4 = immediate as destination: illegal, raises vector 4.
+        # opcode 19C7 = move.b d7,(#$....) - dm=7, dr=4 (immediate dest)
+        cpu, bus = make_cpu([0x19C7, 0x1234, 0x4E71], org=0x20000)
+        bus.mem[0x10:0x14] = b'\x00\x00\x20\x10'   # vector 4 -> 0x2010
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x2010)
+        # PC-relative destination (reg 2) also illegal: 15C7 = move.b d7,(d16,PC)
+        cpu, bus = make_cpu([0x15C7, 0x0004, 0x4E71], org=0x20000)
+        bus.mem[0x10:0x14] = b'\x00\x00\x20\x10'
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x2010)
+
+    def test_link_unlk(self):
+        cpu, _ = make_cpu([0x4E50, 0xFFFC])  # link a0,#-4
+        cpu.a[0] = 0x5000
+        sp0 = cpu.a[7]
+        cpu.step()
+        self.assertEqual(cpu.a[7], sp0 - 8)
+        self.assertEqual(cpu.a[0], sp0 - 4)
+        cpu, _ = make_cpu([0x4E58])           # unlk a0
+        cpu.a[0] = 0x70000
+        cpu.a[7] = 0x70000
+        cpu.bus.mem[0x70000:0x70004] = b'\x00\x00\x80\x00'
+        cpu.step()
+        self.assertEqual(cpu.a[0], 0x8000)
+        self.assertEqual(cpu.a[7], 0x70004)
+
+    def test_move_usp(self):
+        cpu, _ = make_cpu([0x4E61])           # move a1,usp
+        cpu.a[1] = 0x1234
+        cpu.step()
+        self.assertEqual(cpu.usp, 0x1234)
+        cpu, _ = make_cpu([0x4E69])           # move usp,a1
+        cpu.usp = 0xABCD
+        cpu.step()
+        self.assertEqual(cpu.a[1], 0xABCD)
+
+    def test_stop_and_rte(self):
+        cpu, _ = make_cpu([0x4E72, 0x0700])   # stop #$0700
+        cpu.step()
+        self.assertTrue(cpu.stopped)
+        cpu.stopped = False
+        cpu.s = 1
+        cpu.a[7] = 0x80000
+        cpu.push32(0x2000)                    # return PC
+        cpu.push16(0x0000)                    # SR: supervisor clear -> user
+        cpu.bus.mem[0x1000] = 0x4E
+        cpu.bus.mem[0x1001] = 0x73            # rte
+        cpu.pc = 0x1000
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x2000)
+        self.assertEqual(cpu.s, 0)
+
+    def test_abcd_sbcd(self):
+        cpu, _ = make_cpu([0xC101])           # abcd d1,d0
+        cpu.d[0] = 0x25
+        cpu.d[1] = 0x17
+        cpu.x = 0
+        cpu.step()
+        self.assertEqual(cpu.d[0] & 0xFF, 0x42)
+        cpu, _ = make_cpu([0x8101])           # sbcd d1,d0
+        cpu.d[0] = 0x42
+        cpu.d[1] = 0x17
+        cpu.step()
+        self.assertEqual(cpu.d[0] & 0xFF, 0x25)
+
+    def test_addx_subx(self):
+        cpu, _ = make_cpu([0xD180])           # addx.l d0,d0
+        cpu.d[0] = 5
+        cpu.x = 1
+        cpu.step()
+        self.assertEqual(cpu.d[0], 11)
+        cpu, _ = make_cpu([0x9181])           # subx.l d1,d0
+        cpu.d[0] = 11
+        cpu.d[1] = 5
+        cpu.x = 1
+        cpu.step()
+        self.assertEqual(cpu.d[0], 5)
+
+    def test_addx_memory_form_is_mode_1(self):
+        """ADDX/SUBX memory form is mode 001 (An direct, repurposed);
+        mode 100 is the legal ADD.L Dn,-(An). ROM evidence: Minerva
+        1.98a1 $42C2 = DFA1 = ADD.L D7,-(A1) must NOT touch A7."""
+        cpu, bus = make_cpu([0xDFA1])         # add.l d7,-(a1)
+        cpu.a[7] = 0x800
+        cpu.a[1] = 0x500
+        cpu.d[7] = 0x10
+        bus.mem[0x4FC:0x500] = b'\x00\x00\x01\x00'
+        cpu.step()
+        self.assertEqual(cpu.a[7], 0x800)      # supervisor stack untouched
+        self.assertEqual(cpu.a[1], 0x4FC)
+        self.assertEqual(int.from_bytes(bus.mem[0x4FC:0x500], 'big'),
+                         0x110)
+        cpu, _ = make_cpu([0xD589])            # addx.l -(a1),-(a2)
+        cpu.a[1] = 0x500
+        cpu.a[2] = 0x400
+        cpu.x = 0
+        cpu.d[1] = 0
+        cpu.d[2] = 0
+        cpu.step()
+        self.assertEqual((cpu.a[1], cpu.a[2]), (0x4FC, 0x3FC))
+
+    def test_shifts(self):
+        cpu, _ = make_cpu([0xE388])           # lsl.l #1,d0
+        cpu.d[0] = 5
+        cpu.step()
+        self.assertEqual(cpu.d[0], 10)
+        cpu, _ = make_cpu([0xE288])           # lsr.l #1,d0
+        cpu.d[0] = 10
+        cpu.step()
+        self.assertEqual(cpu.d[0], 5)
+        cpu, _ = make_cpu([0xE398])           # rol.l #1,d0
+        cpu.d[0] = 0x80000001
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0x00000003)
+        cpu, _ = make_cpu([0xE280])           # asr.l #1,d0
+        cpu.d[0] = 0x80000000
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0xC0000000)
+
+    def test_bitops(self):
+        cpu, _ = make_cpu([0x0800, 0x0400, 0x0000])  # btst #4,d0
+        cpu.d[0] = 0x10
+        cpu.step()
+        self.assertEqual(cpu.z, 0)
+        cpu, _ = make_cpu([0x0840, 0x0400, 0x0000])  # bchg #4,d0
+        cpu.d[0] = 0x10
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0)
+        cpu, _ = make_cpu([0x0880, 0x0400, 0x0000])  # bclr #4,d0
+        cpu.d[0] = 0x10
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0)
+        cpu, _ = make_cpu([0x08C0, 0x0400, 0x0000])  # bset #4,d0
+        cpu.d[0] = 0
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0x10)
+
+    def test_ori_to_ccr(self):
+        cpu, _ = make_cpu([0x003C, 0x001F])   # ori.b #$1f,ccr
+        cpu.step()
+        self.assertEqual(cpu.ccr, 0x1F)
+
+    def test_movep(self):
+        cpu, bus = make_cpu([0x0108, 0x0000])  # movep.w (0,a0),d0
+        cpu.a[0] = 0x2000
+        bus.mem[0x2000] = 0x12
+        bus.mem[0x2002] = 0x34
+        cpu.step()
+        self.assertEqual(cpu.d[0] & 0xFFFF, 0x1234)
+
+    def test_cmpm(self):
+        cpu, bus = make_cpu([0xB109])         # cmpm.b (a0)+,(a1)+
+        cpu.a[0] = 0x2000
+        cpu.a[1] = 0x3000
+        bus.mem[0x2000] = 5
+        bus.mem[0x3000] = 5
+        cpu.step()
+        self.assertEqual(cpu.z, 1)
+        self.assertEqual((cpu.a[0], cpu.a[1]), (0x2001, 0x3001))
+
+    def test_reset_vectors(self):
+        cpu, bus = make_cpu([])
+        bus.mem[0x00:0x04] = b'\x00\x08\x00\x00'
+        bus.mem[0x04:0x08] = b'\x00\x01\x00\x00'
+        cpu.reset()
+        self.assertEqual(cpu.a[7], 0x80000)
+        self.assertEqual(cpu.pc, 0x10000)
+
+    def test_cycles_counted(self):
+        cpu, _ = make_cpu([0x4E71])           # nop: opcode fetch = 2 bytes
+        c0 = cpu.cycles
+        cpu.step()
+        self.assertEqual(cpu.cycles - c0, 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class TestShiftCarry(unittest.TestCase):
+    """Core bug 14: LSL/ASL carry is the last bit shifted OUT, not a
+    result bit. ROM evidence: Minerva ss_int2 LSL.B #4,D7 (E90F) on the
+    $18021 pending byte, BCS->exint / BMI->frint dispatch."""
+
+    def _run_op(self, opcode, d7):
+        cpu, _ = make_cpu([opcode])
+        cpu.d[7] = d7
+        cpu.step()
+        return cpu, cpu.d[7] & 0xFF
+
+    def test_lsl4_carry_is_last_bit_out(self):
+        # E90F = LSL.B #4,D7: $08 -> C must be 0 (bit 4 clear), N set
+        cpu, res = self._run_op(0xE90F, 0x08)
+        self.assertEqual(res, 0x80)
+        self.assertEqual(cpu.sr & 1, 0)          # C clear
+        self.assertEqual((cpu.sr >> 3) & 1, 1)   # N set
+        # $18 -> bit 4 set: C set this time
+        cpu, res = self._run_op(0xE90F, 0x18)
+        self.assertEqual(res, 0x80)
+        self.assertEqual(cpu.sr & 1, 1)
+
+    def test_asl_carry_same_law(self):
+        # E907 = ASL.B #4,D7 (bits 4-3 select ASx/LSx/ROXx/ROTx)
+        cpu, res = self._run_op(0xE907, 0x08)
+        self.assertEqual(res, 0x80)
+        self.assertEqual(cpu.sr & 1, 0)
+        cpu, res = self._run_op(0xE907, 0x18)
+        self.assertEqual(cpu.sr & 1, 1)
+
+
+class TestRotateFlags(unittest.TestCase):
+    """Core bug 15: ROL/ROR must not touch X, and C is the last bit
+    rotated OUT of the operand (not a bit of the result). ROM evidence:
+    Minerva 1.98a1 ii_raw bus-init loop at $AFE0-$AFF8 (ror.b #8,d6 /
+    rol.b d0,d6 / ror.b d0,d6 / roxl.b #2,d6 / bcs, from m/ii/drive.asm
+    verlp) hung forever when ROL/ROR faked X:=C: the corrupted X fed
+    wrong branches in the command-byte chain and the loop was entered
+    with D6=$ff, so roxl.b #2 kept C set and it never fell through."""
+
+    def _run_op(self, opcode, dval, dreg=6, x=0):
+        cpu, _ = make_cpu([opcode])
+        cpu.d[dreg] = dval
+        cpu.x = x
+        cpu.step()
+        return cpu
+
+    def test_ror8_c_is_last_bit_out_and_x_untouched(self):
+        # E01E = ROR.B #8,D6 on $FF: value unchanged, C = last bit out
+        # of the 8 single rotations = original bit 7 = 1; X untouched.
+        cpu = self._run_op(0xE01E, 0xFF, x=0)
+        self.assertEqual(cpu.d[6] & 0xFF, 0xFF)
+        self.assertEqual(cpu.c, 1)
+        self.assertEqual(cpu.x, 0)
+
+    def test_rol_ror_one_carry(self):
+        # E318 = ROL.B #1,D0: $80 -> $01, C = old bit 7 = 1
+        cpu = self._run_op(0xE318, 0x80, dreg=0)
+        self.assertEqual(cpu.d[0] & 0xFF, 0x01)
+        self.assertEqual(cpu.c, 1)
+        # E218 = ROR.B #1,D0: $01 -> $80, C = old bit 0 = 1
+        cpu = self._run_op(0xE218, 0x01, dreg=0)
+        self.assertEqual(cpu.d[0] & 0xFF, 0x80)
+        self.assertEqual(cpu.c, 1)
+
+    def test_roxl2_uses_x(self):
+        # E516 = ROXL.B #2,D6 (the verlp opcode). $ff with X=0: the
+        # zero enters the byte, result $fd, C=X=1.
+        cpu = self._run_op(0xE516, 0xFF, x=0)
+        self.assertEqual(cpu.d[6] & 0xFF, 0xFD)
+        self.assertEqual(cpu.c, 1)
+        self.assertEqual(cpu.x, 1)
+
+    def test_ror_regcount_x_untouched(self):
+        # E03E = ROR.B D0,D6 (register count, verlp opcode) with D0=11:
+        # eleven single right rotations, C = original bit (11-1)%8 = 2.
+        cpu, _ = make_cpu([0xE03E])
+        cpu.d[6] = 0b00000100          # only bit 2 set
+        cpu.d[0] = 11
+        cpu.x = 0
+        cpu.step()
+        self.assertEqual(cpu.c, 1)
+        self.assertEqual(cpu.x, 0)      # X untouched despite C set
+
+    def test_verlp_exits_when_zero_returns_to_x(self):
+        # Nine ROXL.B #2 rotations from $FF/X=0 bring the zero back to
+        # X: the 9th clears C (verlp's exit condition, per drive.asm
+        # "exec code 9 times").
+        cpu, _ = make_cpu([0xE516])
+        cpu.d[6] = 0xFF
+        cpu.x = 0
+        clears = 0
+        for _ in range(9):
+            cpu.pc = 0x1000
+            cpu.step()
+            if cpu.c == 0:
+                clears += 1
+        self.assertEqual(cpu.d[6] & 0xFF, 0xFF)   # data unchanged
+        self.assertEqual(clears, 1)              # exactly one clear

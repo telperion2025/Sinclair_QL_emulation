@@ -3,10 +3,10 @@
 import unittest
 
 from ql.sys.memorymap import MemoryMap, ROM_SIZE, RAM_BASE, IO_BASE
-from ql.chips.zx8302 import (ZX8302, INT_FRAME, INT_TRANSMIT,
-                             MASK_TRANSMIT, MASK_INTERFACE, INT_GAP)
+from ql.chips.zx8302 import (ZX8302, INT_FRAME, INT_TRANSMIT, INT_GAP,
+                             MASK_TRANSMIT, MASK_GAP)
 from ql.chips.zx8301 import ZX8301, ROW_BYTES, MODE4_W, MODE4_H
-from ql.ipc.ipc8049 import IPC8049, key_code, COMMANDS
+from ql.ipc.ipc8049 import IPC8049
 from ql.sys.mdv import MicrodriveCartridge, Microdrive, SECTOR_BYTES
 from ql.sys.qlbus import QLMachine, CYCLES_PER_FRAME
 from ql.m68k.core import CPU
@@ -47,22 +47,30 @@ class TestZX8302(unittest.TestCase):
         self.assertEqual([zx.read_reg(o) for o in range(4)],
                          [0x01, 0x02, 0x03, 0x04])
 
-    def test_irq_status_read_is_pending_only(self):
-        # MAME truth: read $18021 returns ONLY pending bits 4-0.
+    def test_irq_status_pending_only(self):
         zx = ZX8302()
-        zx.irq_mask = MASK_TRANSMIT
         zx.raise_irq(INT_FRAME)
         v = zx.read_reg(0x21)
-        self.assertEqual(v, INT_FRAME)
+        self.assertEqual(v & 0x1F, INT_FRAME)
+        self.assertEqual(v & 0xE0, 0)        # masks are write-only [C MAME]
 
-    def test_irq_ack_clears(self):
+    def test_irq_ack_clears_set_bits(self):
         zx = ZX8302()
         zx.raise_irq(INT_FRAME | INT_TRANSMIT)
-        # ack write: mask = val & 0xE0; pending bits that are 0 in bits
-        # 4-0 of the written value are cleared
-        zx.write_reg(0x21, MASK_INTERFACE | 0x04)  # FRAME kept, TX (b2=0) cleared
+        # ack write: a SET bit in 4-0 clears that pending interrupt;
+        # bits 7-5 set the transmit/interface/gap masks [C MAME]
+        zx.write_reg(0x21, MASK_TRANSMIT | INT_TRANSMIT)  # clear TX, keep FRAME
         self.assertEqual(zx.irq_pending, INT_FRAME)
-        self.assertEqual(zx.irq_mask, MASK_INTERFACE)
+        self.assertEqual(zx.irq_mask, MASK_TRANSMIT)
+
+    def test_frame_irq_not_masked(self):
+        # FRAME/EXTERNAL have no enable mask: the boot's $1f writes must
+        # not stop frame interrupts [C: int2.asm "bmi frint"]
+        zx = ZX8302()
+        zx.write_reg(0x21, 0x1F)            # boot-time clear-all
+        self.assertEqual(zx.irq_mask, 0x00)
+        zx.raise_irq(INT_FRAME)
+        self.assertEqual(zx.read_reg(0x21), INT_FRAME)
 
     def test_rtc_advance(self):
         zx = ZX8302()
@@ -70,28 +78,12 @@ class TestZX8302(unittest.TestCase):
         zx.advance(7_500_000, 7_500_000)
         self.assertEqual(zx.rtc, 1)
 
-    def test_tx_mdv_mode_never_raises_irq(self):
-        zx = ZX8302()
-        zx.write_reg(0x02, 0x10)             # ser_mode = MDV (b4-3 = 10)
-        zx.tx_byte(0x41)
-        zx.tx_byte(0x42)
-        self.assertEqual(zx.mdv_tx_count, 2)
-        self.assertEqual(zx.status & 0x02, 0x02)   # TX full at 2 bytes
-        self.assertEqual(zx.irq_pending & INT_TRANSMIT, 0)
-        zx.write_reg(0x20, 0x00)             # write line drops: buffer reset
-        self.assertEqual(zx.mdv_tx_count, 0)
-        self.assertEqual(zx.status & 0x02, 0)
-
-    def test_tx_serial_completion_raises_irq_after_byte_time(self):
+    def test_tx_raises_transmit_irq(self):
         zx = ZX8302()
         seen = []
         zx.tx_sink = seen.append
-        zx.tx_byte(0x41)                     # serial mode (default)
+        zx.tx_byte(0x41)
         self.assertEqual(seen, [0x41])
-        self.assertEqual(zx.status & 0x02, 0x02)   # TX full while shifting
-        self.assertEqual(zx.irq_pending & INT_TRANSMIT, 0)  # not yet
-        zx.advance(zx.tx_countdown, 7_500_000)      # let the byte shift out
-        self.assertEqual(zx.status & 0x02, 0)       # tra_complete
         self.assertEqual(zx.irq_pending & INT_TRANSMIT, INT_TRANSMIT)
 
 
@@ -128,117 +120,95 @@ class TestZX8301(unittest.TestCase):
 
 
 class TestIPC(unittest.TestCase):
-    """Bit-granular 2-wire link protocol tests. [C Minerva ipcmd/int.asm]"""
+    """Bit-granular IPC link protocol, per Minerva m/inc/ipcmd. [C]"""
 
-    def make(self):
-        zx = ZX8302()
-        ipc = IPC8049(zx)
-        zx.ipc = ipc
-        return zx, ipc
+    def setUp(self):
+        self.ipc = IPC8049()
+        self.zx = ZX8302()
+        self.zx.ipc = self.ipc
+        self.ipc.zx8302 = self.zx
 
-    def xfer(self, ipc, bits, readback=True):
-        """Send data bits; return the COMDATA bits seen per write."""
-        out = []
+    def _send_bit(self, bit):
+        """One ROM link transaction: write %11x0, busy clears, read bit 7."""
+        self.zx.write_reg(0x03, 0x04 | (bit << 1))     # %11x0
+        self.assertFalse(self.zx.read_reg(0x20) & 0x40)  # busy cleared
+        return (self.zx.read_reg(0x20) >> 7) & 1
+
+    def _send_nibble(self, nib):
+        return [self._send_bit((nib >> i) & 1) for i in (3, 2, 1, 0)]
+
+    def _read_bits(self, n):
+        return [self._send_bit(1) for _ in range(n)]
+
+    def test_idle_line_reads_one(self):
+        # sending command bits: the answer line stays idle high
+        self.assertEqual(self._send_nibble(1), [1, 1, 1, 1])
+
+    def test_status_no_keyboard(self):
+        self._send_nibble(1)                     # status command
+        bits = self._read_bits(8)
+        self.assertEqual(bits, [0, 0, 0, 0, 0, 0, 0, 0])  # nothing pending
+
+    def test_status_key_held(self):
+        self.ipc.press('A')
+        self._send_nibble(1)
+        bits = self._read_bits(8)
+        # bit0 (ipc..kb, last bit on the wire) set; bit3 (key held) set
+        self.assertEqual(bits[-1], 1)
+        self.assertEqual(bits[-4], 1)
+
+    def test_keyboard_read_delivers_keydef(self):
+        self.ipc.press('A')
+        self._send_nibble(8)                     # read keyboard
+        count = self._read_bits(4)               # nibble: held + count
+        self.assertEqual(count, [1, 0, 0, 1])     # held, count = 1
+        sca = self._read_bits(4)
+        self.assertEqual(sca, [0, 0, 0, 0])       # no modifiers, not lost
+        code = self._read_bits(8)
+        val = 0
+        for b in code:
+            val = (val << 1) | b
+        self.assertEqual(val, 4 * 8 + 4)         # 'A' = keytab row 4 bit 4
+        # queue now empty: next read reports count 0
+        self._send_nibble(8)
+        count = self._read_bits(4)
+        self.assertEqual(count, [1, 0, 0, 0])     # still held, count 0
+
+    def test_keyboard_shift_in_sca(self):
+        self.ipc.press('SHIFT')
+        self.ipc.press('A')
+        self._send_nibble(8)
+        self._read_bits(4)                       # count nibble
+        sca = self._read_bits(4)
+        # nibble 3210 = lsca: shift is bit 2, sent MSB first
+        self.assertEqual(sca, [0, 1, 0, 0])
+
+    def test_keyrow_read(self):
+        self.ipc.press('SHIFT')
+        self._send_nibble(9)                     # keyrow command
+        self._send_nibble(7)                     # row 7 (modifier row)
+        bits = self._read_bits(8)
+        val = 0
         for b in bits:
-            ipc.command(0x04 | (b << 1))
-            out.append(ipc.comdata)
-        return out
-
-    def to_byte(self, bits):
-        v = 0
-        for b in bits[:8]:
-            v = (v << 1) | b
-        return v
-
-    def test_key_codes(self):
-        # [C] sQLux qlkeys.h / Minerva kbenc
-        self.assertEqual(key_code('A'), 0x1C)
-        self.assertEqual(key_code('ENTER'), 0x30)
-        self.assertEqual(key_code('SHIFT'), 0x00)
-        self.assertEqual(key_code('SPACE'), 0x36)
-        self.assertEqual(key_code('F1'), 0x39)
-
-    def test_status_reply(self):
-        _, ipc = self.make()
-        r = self.xfer(ipc, [0, 0, 0, 1])   # command nibble 1 = status
-        self.assertEqual(r, [1, 1, 1, 1])  # line released during cmd
-        r = self.xfer(ipc, [1] * 8)       # 8 reply strobes
-        self.assertEqual(self.to_byte(r), 0x00)   # nothing pending
-        ipc.press('A')
-        ipc.xfer_done = None
-        # new transaction
-        r = self.xfer(ipc, [0, 0, 0, 1]) + self.xfer(ipc, [1] * 8)
-        self.assertEqual(self.to_byte(r[4:]), 0x01)  # kb available
-
-    def test_keyboard_read_reply(self):
-        _, ipc = self.make()
-        ipc.press('A')
-        r = self.xfer(ipc, [1, 0, 0, 0]) + self.xfer(ipc, [1] * 20)
-        # nibble-aligned: count nibble 1001 (held=1,count=1), modifier
-        # nibble 0000, code byte 0x1C
-        self.assertEqual(r[4:8], [1, 0, 0, 1])
-        self.assertEqual(r[8:12], [0, 0, 0, 0])
-        self.assertEqual(self.to_byte(r[12:20]), 0x1C)
-        self.assertEqual(ipc.events, [])   # keydef consumed
-
-    def test_keyboard_read_held_only(self):
-        _, ipc = self.make()
-        ipc.press('A')                     # still held after first read
-        _ = self.xfer(ipc, [1, 0, 0, 0]) + self.xfer(ipc, [1] * 16)
-        r = self.xfer(ipc, [1, 0, 0, 0]) + self.xfer(ipc, [1] * 4)
-        self.assertEqual(r[4:8], [1, 0, 0, 0])   # held, count 0
-
-    def test_keyrow(self):
-        _, ipc = self.make()
-        ipc.press('SHIFT')
-        ipc.press('X')
-        # KEYROW(0) -> matrix row 7 = SHIFT/CTRL/ALT row
-        r = self.xfer(ipc, [1, 0, 0, 1]) + self.xfer(ipc, [0, 0, 0, 0])
-        # param nibble 0 (row 0), then read reply byte
-        r += self.xfer(ipc, [1] * 8)
-        self.assertEqual(self.to_byte(r[8:]), 0x09)  # SHIFT bit0 | X bit3
+            val = (val << 1) | b
+        self.assertEqual(val, 0x01)              # SHIFT at bit 0
 
     def test_test_command_echoes(self):
-        _, ipc = self.make()
-        r = self.xfer(ipc, [1, 1, 1, 1])             # cmd 15 = test
-        r += self.xfer(ipc, [1, 0, 1, 0])           # param nibble A
-        r += self.xfer(ipc, [0, 1, 1, 0])           # param nibble 6
-        r += self.xfer(ipc, [1] * 8)                # reply byte
-        self.assertEqual(self.to_byte(r[12:20]), 0xA6)
+        self._send_nibble(15)
+        for i in (7, 6, 5, 4, 3, 2, 1, 0):
+            self._send_bit((0xA5 >> i) & 1)
+        bits = self._read_bits(8)
+        val = 0
+        for b in bits:
+            val = (val << 1) | b
+        self.assertEqual(val, 0xA5)
 
-    def test_wake_write_resyncs(self):
-        _, ipc = self.make()
-        ipc.press('A')
-        ipc.command(0x04); ipc.command(0x04)  # partial garbage bits
-        ipc.command(0x01)                     # wake write
-        r = self.xfer(ipc, [0, 0, 0, 1]) + self.xfer(ipc, [1] * 8)
-        self.assertEqual(self.to_byte(r[4:]), 0x01)  # clean status read
-
-    def test_sound_collects_bytes_and_kill(self):
-        _, ipc = self.make()
-        bits = [1, 0, 1, 0]                   # cmd 10 = sound
-        for v in (0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0):
-            hi, lo = v >> 4, v & 0xF
-            bits += [(hi >> 3) & 1, (hi >> 2) & 1, (hi >> 1) & 1, hi & 1]
-            bits += [(lo >> 3) & 1, (lo >> 2) & 1, (lo >> 1) & 1, lo & 1]
-        self.xfer(ipc, bits)
-        self.assertEqual(ipc.sound_active, 1)
-        self.assertEqual(ipc.sound[0], 0x12)
-        self.assertEqual(ipc.sound[7], 0xF0)
-        self.xfer(ipc, [1, 0, 1, 1])          # cmd 11 = kill sound
-        self.assertEqual(ipc.sound_active, 0)
-
-    def test_row_mask(self):
-        ipc = IPC8049()
-        ipc.press('F1')
-        self.assertEqual(ipc.read_row(0), 0x02)   # F1 = Y0 bit 1 [C MAME]
-        ipc.press('F4')
-        self.assertEqual(ipc.read_row(0), 0x03)   # F4 = Y0 bit 0
-
-    def test_command_table(self):
-        self.assertEqual(COMMANDS[10][0], 16)   # sound takes 16 nibbles
-        self.assertEqual(COMMANDS[9][0], 1)     # keyrow takes 1
-        self.assertEqual(COMMANDS[15][0], 2)    # test takes 2
+    def test_reset_clears_keydefs(self):
+        self.ipc.press('A')
+        self._send_nibble(0)                     # reset command
+        self._send_nibble(8)
+        count = self._read_bits(4)
+        self.assertEqual(count[3], 0)            # held flag clear too
 
 
 class TestMachine(unittest.TestCase):

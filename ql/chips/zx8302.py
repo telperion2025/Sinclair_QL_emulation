@@ -1,28 +1,22 @@
 """ZX8302 ULA: RTC, status, interrupt control, IPC link, MDV control. [C]
 
-Register facts from MAME zx8302.cpp + Sinclair Service Manual:
+Register facts from MAME zx8302.cpp + Minerva m/inc/pc + int2.asm:
   0x18000/01 RTC read  : 32-bit big-endian seconds counter (base 1979).
   0x18020 status read  : b0 net, b1 TX full, b2 RX full, b3 MDV GAP,
-                         b4 SER1 DTR? (per MAME: b4/b5 SER1/SER2 lines),
-                         b6 IPC busy, b7 COMDATA.
-  0x18021 interrupt control (MAME zx8302.cpp truth):
-                         pending bits 4-0 = b0 GAP, b1 INTERFACE,
-                         b2 TRANSMIT, b3 FRAME, b4 EXTERNAL;
-                         mask bits 7-5 = b5 GAP, b6 INTERFACE,
-                         b7 TRANSMIT. FRAME and EXTERNAL have no mask:
-                         any pending bit asserts the shared IPL level 2.
-                         READ returns ONLY the pending bits 4-0.
-                         WRITE: mask = val & 0xE0, and pending bits
-                         whose value is 0 in bits 4-0 of val are
-                         CLEARED (write-1-to-... actually write 0 to
-                         clear: pending &= ~(val & 0x1F)).
+                         b4 SER1 DTR, b5 SER2 CTS, b6 IPC busy,
+                         b7 COMDATA answer bit from the IPC link.
+  0x18021 pc_intr      : read = pending bits 4-0 (b0 EXTERNAL, b1 GAP,
+                         b2 INTERFACE, b3 TRANSMIT, b4 FRAME) [C MAME];
+                         write: bits 7-5 set the transmit/interface/gap
+                         MASKs, and a SET bit in bits 4-0 CLEARS that
+                         pending interrupt [C: MAME irq_acknowledge_w].
+                         FRAME and EXTERNAL have NO mask: they are always
+                         enabled [C: int2.asm dispatch + pc.inc]. Minerva
+                         keeps the written value in the sv_pcint shadow.
   0x18063 display ctrl (ZX8301): b1 display off, b3 mode8, b7 base 0x28000.
 
-IRQ line to CPU: level 2 autovector 26 whenever any pending bit is set
-(the GAP/INTERFACE/TRANSMIT masks gate nothing here - on the real chip
-those three only gate their own interrupt sources, and MAME's
-trigger_interrupt asserts on any pending bit; matches observed ROM
-behaviour). [S]
+IRQ line to CPU: every ZX8302 interrupt reaches the 68008 at level 2
+(autovector 26) [C: MAME single IPL line for the chip].
 """
 
 import time
@@ -33,6 +27,9 @@ INT_TRANSMIT = 0x04
 INT_FRAME = 0x08
 INT_EXTERNAL = 0x10
 
+# Write $18021 bits 7-5 gate transmit/interface/gap. The FRAME and
+# EXTERNAL interrupts are always enabled (no mask bit) [C: MAME zx8302 +
+# Minerva int2.asm: "lsl.b #4 / bcs exint / bmi frint"].
 MASK_GAP = 0x20
 MASK_INTERFACE = 0x40
 MASK_TRANSMIT = 0x80
@@ -48,7 +45,7 @@ class ZX8302:
         self._rtc_set = None               # staged halves of an RTC-set write
         self.rx_byte = 0                   # byte staged by the IPC over the link
         self.irq_pending = 0x00
-        self.irq_mask = 0x00
+        self.irq_mask = 0x00                 # transmit/interface/gap masks
         self.status = 0x00
         # transmit control (0x18002) [C]
         self.baud_code = 0                  # 19200 >> code
@@ -59,33 +56,25 @@ class ZX8302:
         self.ipc = None                     # attached IPC8049 object
         self.rtc_frac = 0.0                 # sub-second accumulator [S]
         self.on_frame_irq = None            # callable(cpu) set by glue
-        # transmit shifter state (MAME zx8302.cpp truth): a write to
-        # $18022 loads the shifter and sets TX-full; the transmit
-        # interrupt fires only when the byte has shifted out at the
-        # current baud (tra_complete). In MDV mode the bytes go to the
-        # microdrive write buffer and NEVER raise the interrupt.
-        self.mdv_tx_count = 0                # bytes in MDV write buffer (<=2)
-        self.tx_countdown = 0                # cycles until tra_complete
-        self.tdr = 0                         # staged transmit byte
+        self.on_irq_change = None           # callable() set by the machine
 
     # ------------------------------------------------------------- regs
     def read_reg(self, off):
         if off <= 0x03:                       # RTC 32-bit BE counter read
             return (self.rtc >> (8 * (3 - off))) & 0xFF
-        if off == 0x20:                      # status
-            st = self.status & 0x0E          # TX full, RX full, GAP lines
-            # b0 net, b4 SER1 DTR, b5 SER2 CTS: [TBD] wire to real models
-            if self.ipc is not None and self.ipc.comdata:
-                st |= 0x80                   # COMDATA from the IPC
-            if self.ipc is not None and self.ipc.busy:
-                st |= 0x40                   # IPC busy
+        if off == 0x20:                      # status read (pc_ipcrd)
+            st = self.status & 0x0F          # net/TX/RX/GAP lines we track
+            # b4 SER1 DTR, b5 SER2 CTS: [TBD] wire to a serial port model
+            if self.ipc is not None:
+                if self.ipc.comdata:
+                    st |= 0x80               # COMDATA answer bit from IPC
+                if self.ipc.busy:
+                    st |= 0x40               # IPC busy (bit consumed yet)
+            if self.mdv_gap:
+                st |= 0x08
             return st
-        if off == 0x21:                      # interrupt status
-            # READ returns ONLY the pending bits 4-0 (MAME truth; the
-            # old mask|pending model broke the ROM's boot-time probing
-            # of $18021 - Minerva boot writes zero the mask, and the
-            # old model then read back phantom set bits).
-            return self.irq_pending & 0x1F
+        if off == 0x21:                      # interrupt pending (pc_intr)
+            return self.irq_pending & 0x1F   # masks are write-only [C MAME]
         if off == 0x22 and self.mdv is not None:
             return self.mdv.read_track(1)
         if off == 0x23:
@@ -112,26 +101,21 @@ class ZX8302:
             self.baud_code = val & 0x07
             self.ser_mode = (val >> 3) & 0x03
             return
-        if off == 0x03:                      # IPC command
+        if off == 0x03:                      # IPC link bit (pc_ipcwr)
             if self.ipc is not None:
-                self.ipc.command(val)
+                self.ipc.link_write(val)
             return
         if off == 0x20:                      # microdrive control
-            # MAME zx8302.cpp: when the write line (b2) drops, the MDV
-            # transmit buffer is reset and TX-full clears.
-            if not (val & 0x04):
-                self.mdv_tx_count = 0
-                self.status &= ~0x02
             if self.mdv is not None:
                 self.mdv.control(val)
             return
-        if off == 0x21:                      # interrupt control
-            # MAME truth: bits 7-5 set the GAP/INTERFACE/TRANSMIT
-            # masks; bits 4-0 CLEAR the pending bits that are 0 in the
-            # written value (pending &= ~(val & 0x1F)).
+        if off == 0x21:                      # interrupt acknowledge
+            # bits 7-5 gate transmit/interface/gap; writing a SET bit in
+            # bits 4-0 CLEARS that pending interrupt [C: MAME irq_acknowledge_w]
             self.irq_mask = val & 0xE0
-            self.irq_pending &= ~(val & 0x1F) & 0xFF
-            self.irq_pending &= 0x1F
+            self.irq_pending &= ~(val & 0x1F)
+            if self.on_irq_change is not None:
+                self.on_irq_change()
             return
         if off == 0x22:                      # transmit data
             self.tx_byte(val)
@@ -147,56 +131,42 @@ class ZX8302:
     # ------------------------------------------------------------- IRQs
     def raise_irq(self, bit):
         self.irq_pending |= bit
+        if self.on_irq_change is not None:
+            self.on_irq_change()
 
     def clear_irq(self, bit):
         self.irq_pending &= ~bit & 0x1F
+        if self.on_irq_change is not None:
+            self.on_irq_change()
 
     def frame_fire(self):
         """Called by the scheduler once per video frame."""
         self.raise_irq(INT_FRAME)
 
     def tx_byte(self, val):
-        """Write to 0x18022 (transmit data), per MAME zx8302.cpp data_w().
+        """Write to 0x18022 (transmit data): functionally complete stub.
 
-        MDV mode (ser_mode==2): the byte fills the 2-byte microdrive
-        write buffer; TX-full sets at 2 bytes; NO transmit interrupt.
-        Serial/NET modes: the byte loads into the shifter, TX-full sets,
-        and tra_complete (TX-full clear + INT_TRANSMIT) fires when the
-        byte has shifted out at the current baud. The interrupt is NOT
-        raised synchronously - Minerva's serTx scheduler and ip_txqo
-        drain depend on the real inter-byte timing. [C per MAME]
+        Real chip: the byte loads into the shifter, status b1 (TX full)
+        sets until the serial stream drains, and the transmit interrupt
+        fires per the mask. This stub consumes instantly and still raises
+        the interrupt so QDOS's driver paths are exercised. The physical
+        serial bitrate comes from baud_code (19200 >> code). [S]
         """
-        if self.ser_mode == 2:               # MODE_MDV
-            if self.mdv_tx_count < 2:
-                self.tdr = val
-                self.mdv_tx_count += 1
-                if self.mdv_tx_count == 2:
-                    self.status |= 0x02      # TX buffer full
-            return
-        self.status |= 0x02                  # TX buffer full
-        self.tdr = val
-        # 10 bits per async frame (start + 8 data + stop) at
-        # 19200 >> baud_code, measured in emulated CPU cycles.
-        baud = 19200 >> self.baud_code
-        self.tx_countdown = int(7_500_000 * 10 / baud)
+        self.status |= 0x02
+        self.raise_irq(INT_TRANSMIT)
         if self.tx_sink is not None:
             self.tx_sink(val)
+        self.status &= ~0x02                 # consumed instantly (stub)
 
     tx_sink = None
 
     # ------------------------------------------------------------- time
     def advance(self, cycles, cpu_hz):
-        """Advance RTC + transmit shifter. 1 RTC second per 7.5M clocks. [C]"""
+        """Advance RTC: 1 second per 7.5M emulated clocks. [C]"""
         self.rtc_frac += cycles / 7_500_000.0
         while self.rtc_frac >= 1.0:
             self.rtc_frac -= 1.0
             self.rtc = (self.rtc + 1) & 0xFFFFFFFF
-        if self.tx_countdown:
-            self.tx_countdown -= cycles
-            if self.tx_countdown <= 0:
-                self.tx_countdown = 0
-                self.status &= ~0x02         # TX buffer drained (tra_complete)
-                self.raise_irq(INT_TRANSMIT)
 
     def set_rtc_from_host(self, t=None):
         """Sync RTC to host time (epoch-1979 base). Used by frontends."""

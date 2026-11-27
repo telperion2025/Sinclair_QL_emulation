@@ -1,1 +1,1536 @@
-{"path":"/home/user/ql_repo/ql/m68k/core.py","content":"\"\"\"68008 CPU core for the Sinclair QL emulator.\n\nHouse pattern (docs/ql/design-spec.md §4.1): standalone single-file core,\ntable-driven dispatch. The dispatch table is a lazy memo of per-opcode\nbound handlers: the first execution of an opcode word resolves it through\nthe classify tree and caches a partially-applied handler, so subsequent\nexecutions cost a single dict hit.\n\nTiming is expressed in 4-cycle bus slots [S]: every byte read or written\ncosts one slot. QL DRAM/video contention is applied by the scheduler, not\nhere. The 68008 is internally a 68000 with a byte-wide bus and (on the QL)\na 20-bit address bus: byte-serialized accesses, big-endian, word-aligned.\n\nOpcode field conventions used below (per the MC68000 PRM):\n  - ALU groups (0,1,2,3,5,7,8,9,B,C,D): ss bits 00=L, 01=B, 10=W.\n  - Single-operand/X forms (group 4, ADDX/SUBX): ss 00=B, 01=W, 10=L.\n  - Shifts (group E reg form): ss 00=B, 01=W, 10=L; memory form ss=11.\nKnown approximations, to settle in the accuracy pass (design-spec S6):\nper-instruction internal cycle costs, and flag edge cases on ROX count 0.\n\"\"\"\n\nimport functools\n\nBYTE, WORD, LONG = 1, 2, 4\nS_1OP = {0: BYTE, 1: WORD, 2: LONG}        # bits 7-6: 00=B 01=W 10=L\n# This map is shared by group 4, the immediate group, ADDX/SUBX,\n# ADDQ/SUBQ and the register-ALU groups 8/9/B/C/D. Bit 8 of those\n# opcodes is NOT part of the size: it selects the variant (ADDX vs\n# ADD, CMPA.W vs CMPA.L, EOR direction, MUL/DIV), so the size is\n# always bits 7-6 in the same B/W/L order. [C] verified against\n# the PM ROM memory-test stream (CMP.L (A5)+,D2 = 0xB49D) and the\n# JM disassembly in resources/.\nMASK = {BYTE: 0xFF, WORD: 0xFFFF, LONG: 0xFFFFFFFF}\n\nV_ADDRESS = 3\nV_ILLEGAL = 4\nV_ZERODIV = 5\nV_CHK = 6\nV_TRAPV = 7\nV_PRIV = 8\nV_TRACE = 9\nV_LINEA = 10\nV_LINEF = 11\nV_TRAP0 = 32\nAUTOVEC_BASE = 25   # autovector 24+level: level 1 -> 25\n\n\nclass AddressError(Exception):\n    pass\n\n\nclass M68KError(Exception):\n    pass\n\n\ndef s8(v):\n    return v - 0x100 if v & 0x80 else v\n\n\ndef s16(v):\n    return v - 0x10000 if v & 0x8000 else v\n\n\ndef s32(v):\n    return v - 0x100000000 if v & 0x80000000 else v\n\n\ndef bitrev16(v):\n    \"\"\"Reverse the 16 bits of v. [C] The predecrement MOVEM register mask\n    is bit-reversed: movem.l d0-a6,-(sp) assembles to 48E7 FFFE and the\n    matching pop is 4CDF 7FFF.\"\"\"\n    r = 0\n    for _ in range(16):\n        r = (r << 1) | (v & 1)\n        v >>= 1\n    return r\n\n\nclass CPU:\n    \"\"\"One 68008. bus must provide read8(addr)/write8(addr, val).\"\"\"\n\n    def __init__(self, bus, addr_bits=20):\n        self.bus = bus\n        self.addr_mask = (1 << addr_bits) - 1\n        self.d = [0] * 8\n        self.a = [0] * 8\n        self.x = self.c = self.v = self.z = self.n = 0\n        self.ipl_mask = 7\n        self.s = 1\n        self.t = 0\n        self.pc = 0\n        self.usp = 0\n        self.pending_ipl = 0\n        self.stopped = False\n        self.cycles = 0\n        self._dispatch = {}\n\n    # ---------------------------------------------------------------- SR\n\n    @property\n    def sr(self):\n        return (self.t << 15) | (self.s << 13) | (self.ipl_mask << 8) | \\\n            (self.x << 4) | (self.n << 3) | (self.z << 2) | (self.v << 1) | self.c\n\n    @sr.setter\n    def sr(self, v):\n        self.t = (v >> 15) & 1\n        self.s = (v >> 13) & 1\n        self.ipl_mask = (v >> 8) & 7\n        self.x = (v >> 4) & 1\n        self.n = (v >> 3) & 1\n        self.z = (v >> 2) & 1\n        self.v = (v >> 1) & 1\n        self.c = v & 1\n\n    @property\n    def ccr(self):\n        return (self.x << 4) | (self.n << 3) | (self.z << 2) | (self.v << 1) | self.c\n\n    @ccr.setter\n    def ccr(self, v):\n        self.x = (v >> 4) & 1\n        self.n = (v >> 3) & 1\n        self.z = (v >> 2) & 1\n        self.v = (v >> 1) & 1\n        self.c = v & 1\n\n    # -------------------------------------------------------------- memory\n\n    def rd8(self, addr):\n        self.cycles += 1\n        return self.bus.read8(addr & self.addr_mask) & 0xFF\n\n    def wr8(self, addr, val):\n        self.cycles += 1\n        self.bus.write8(addr & self.addr_mask, val & 0xFF)\n\n    def rd16(self, addr):\n        if addr & 1:\n            raise AddressError('r%06x' % addr)\n        return (self.rd8(addr) << 8) | self.rd8(addr + 1)\n\n    def wr16(self, addr, val):\n        if addr & 1:\n            raise AddressError('w%06x' % addr)\n        self.wr8(addr, (val >> 8) & 0xFF)\n        self.wr8(addr + 1, val & 0xFF)\n\n    def rd32(self, addr):\n        if addr & 1:\n            raise AddressError('r%06x' % addr)\n        return (self.rd16(addr) << 16) | self.rd16(addr + 2)\n\n    def wr32(self, addr, val):\n        if addr & 1:\n            raise AddressError('w%06x' % addr)\n        self.wr16(addr, (val >> 16) & 0xFFFF)\n        self.wr16(addr + 2, val & 0xFFFF)\n\n    def _rd(self, size, addr):\n        return {BYTE: self.rd8, WORD: self.rd16, LONG: self.rd32}[size](addr)\n\n    def _wr(self, size, addr, val):\n        {BYTE: self.wr8, WORD: self.wr16, LONG: self.wr32}[size](addr, val)\n\n    def fetch16(self):\n        \"\"\"Read the next instruction word and advance PC.\n\n        PC always advances by 2 even for the one-word opcodes: any\n        extension words were already consumed when the handler runs, so\n        self.pc at handler time points at the *next* instruction. This is\n        the convention behind every `push32(self.pc)` (BSR/JSR/TRAP) and\n        `self.pc + off` (branches) in the handlers below.\n        \"\"\"\n        v = self.rd16(self.pc)\n        self.pc = (self.pc + 2) & 0xFFFFFFFF\n        return v\n\n    # --------------------------------------------------------------- stack\n\n    def push16(self, val):\n        self.a[7] = (self.a[7] - 2) & 0xFFFFFFFF\n        self.wr16(self.a[7], val)\n\n    def push32(self, val):\n        self.a[7] = (self.a[7] - 4) & 0xFFFFFFFF\n        self.wr32(self.a[7], val)\n\n    def pop16(self):\n        v = self.rd16(self.a[7])\n        self.a[7] = (self.a[7] + 2) & 0xFFFFFFFF\n        return v\n\n    def pop32(self):\n        v = self.rd32(self.a[7])\n        self.a[7] = (self.a[7] + 4) & 0xFFFFFFFF\n        return v\n\n    # ---------------------------------------------------------- exceptions\n\n    def exception(self, vector, pushed_pc=None, level=None):\n        \"\"\"Enter an exception: push PC + old SR, switch to supervisor.\n\n        `pushed_pc` is the program-counter value stacked as the return\n        address. For instruction-related traps that is the word boundary of\n        the offending opcode (pc - 2 after the fetch); for interrupts it is\n        the pc of the *next* unexecuted instruction (plain self.pc).\n\n        `level`, when given (autovectored interrupts), is written into the\n        SR interrupt mask on entry, as the real 68000 does during interrupt\n        acknowledgement. This prevents the same interrupt from re-firing\n        while its handler runs (it would otherwise nest forever, since the\n        external pending flag is only cleared when the handler writes the\n        ZX8302 interrupt-acknowledge register).\n        \"\"\"\n        old_sr = self.sr\n        if not self.s:\n            self.usp = self.a[7]\n        self.s = 1\n        self.t = 0\n        if level is not None:\n            self.ipl_mask = level\n        if pushed_pc is None:\n            pushed_pc = self.pc\n        self.push32(pushed_pc)\n        self.push16(old_sr)\n        self.pc = self.rd32(vector * 4)\n\n    def reset(self):\n        \"\"\"Hard reset: fetch SSP from vector 0 and PC from vector 4.\n\n        The dispatch cache is cleared because nothing about the machine\n        state survives a reset (and it keeps the dict bounded if a test\n        harness resets repeatedly).\n        \"\"\"\n        self.s = 1\n        self.t = 0\n        self.ipl_mask = 7                 # all interrupt levels masked off\n        self.stopped = False\n        self._dispatch.clear()\n        self.a[7] = self.rd32(0)\n        self.pc = self.rd32(4)\n\n    # -------------------------------------------------------- flag helpers\n\n    def _setnz(self, res, mask):\n        res &= mask\n        self.n = 1 if res & ((mask >> 1) + 1) else 0\n        self.z = 1 if res == 0 else 0\n\n    def _flags_logic(self, res, mask):\n        self._setnz(res, mask)\n        self.c = 0\n        self.v = 0\n\n    def _flags_add(self, src, dst, mask):\n        res = (src & mask) + (dst & mask)\n        self._setnz(res, mask)\n        self.c = 1 if res > mask else 0\n        sb = (mask >> 1) + 1\n        self.v = 1 if ((src & sb) == (dst & sb)) and ((res & sb) != (src & sb)) else 0\n        return res & mask\n\n    def _flags_sub(self, src, dst, mask):    # dst - src\n        res = (dst & mask) - (src & mask)\n        self._setnz(res, mask)\n        self.c = 1 if (dst & mask) < (src & mask) else 0\n        sb = (mask >> 1) + 1\n        self.v = 1 if ((src & sb) != (dst & sb)) and ((res & sb) != (dst & sb)) else 0\n        return res & mask\n\n    # ------------------------------------------------------------- EA model\n    # Resolved EA: ('d', reg) | ('a', reg) | ('m', addr) | ('i', value)\n    #\n    # The resolver runs at handler time and consumes any extension words\n    # (displacement, index, absolute) via fetch16, in PRM order. Addressing\n    # modes with side effects (post/pre increment) mutate An here, so an EA\n    # must be resolved exactly once per operand access. That is why e.g.\n    # _op_move resolves source before destination: on the real chip the\n    # effective address is also evaluated in that order.\n\n    def ea_resolve(self, size, mode, reg):\n        if mode == 0:\n            return ('d', reg)\n        if mode == 1:\n            return ('a', reg)\n        if mode == 2:\n            return ('m', self.a[reg])\n        if mode == 3:\n            addr = self.a[reg]\n            # A7 must stay word-aligned even on byte accesses (SP semantics);\n            # every other An steps by the operand size.\n            step = 2 if (reg == 7 and size == BYTE) else size\n            self.a[reg] = (self.a[reg] + step) & 0xFFFFFFFF\n            return ('m', addr)\n        if mode == 4:\n            step = 2 if (reg == 7 and size == BYTE) else size\n            self.a[reg] = (self.a[reg] - step) & 0xFFFFFFFF\n            return ('m', self.a[reg])\n        if mode == 5:\n            off = s16(self.fetch16())\n            return ('m', (self.a[reg] + off) & 0xFFFFFFFF)\n        if mode == 6:\n            # Brief extension word: bits 15-12 = [D/A][reg num] with\n            # bit 15 selecting DATA (0) vs ADDRESS (1) register [C] -\n            # bit 12 belongs to the register NUMBER, not the D/A flag.\n            # Bit 11 = index size: 0 = sign-extended word, 1 = long.\n            ext = self.fetch16()\n            idxreg = (ext >> 12) & 7\n            idx = self.a[idxreg] if (ext >> 15) & 1 else self.d[idxreg]\n            idx = s16(idx & 0xFFFF) if not ext & 0x800 else s32(idx)\n            return ('m', (self.a[reg] + s8(ext & 0xFF) + idx) & 0xFFFFFFFF)\n        # mode 7\n        if reg == 0:\n            return ('m', s16(self.fetch16()) & 0xFFFFFFFF)\n        if reg == 1:\n            hi = self.fetch16()\n            return ('m', (hi << 16) | self.fetch16())\n        if reg == 2:\n            # (d16,PC): the displacement is measured from the ADDRESS OF\n            # THE EXTENSION WORD, i.e. PC-of-ext, not PC-after-ext (PRM).\n            off = s16(self.fetch16())\n            return ('m', (self.pc - 2 + off) & 0xFFFFFFFF)\n        if reg == 3:\n            # (d8,PC,Xn): extension-word base; bit 15 of the ext word\n            # selects data (0) vs address (1) index register [C].\n            ext = self.fetch16()\n            idxreg = (ext >> 12) & 7\n            idx = self.a[idxreg] if (ext >> 15) & 1 else self.d[idxreg]\n            idx = s16(idx & 0xFFFF) if not ext & 0x800 else s32(idx)\n            return ('m', (self.pc - 2 + s8(ext & 0xFF) + idx) & 0xFFFFFFFF)\n        if reg == 4:\n            if size == LONG:\n                return ('i', (self.fetch16() << 16) | self.fetch16())\n            return ('i', self.fetch16() & MASK[size])\n        raise M68KError('EA 7/%d' % reg)\n\n    def read_ea(self, size, ea):\n        kind, val = ea\n        if kind == 'd':\n            return self.d[val] & MASK[size]\n        if kind == 'a':\n            return self.a[val] & MASK[size]\n        if kind == 'm':\n            return self._rd(size, val)\n        if kind == 'i':\n            return val & MASK[size]\n        raise M68KError('EA read')\n\n    def write_ea(self, size, ea, value):\n        kind, val = ea\n        value &= MASK[size]\n        if kind == 'd':\n            self.d[val] = (self.d[val] & ~MASK[size]) | value\n        elif kind == 'a':\n            self.a[val] = value & 0xFFFFFFFF\n        elif kind == 'm':\n            self._wr(size, val, value)\n        else:\n            raise M68KError('EA write')\n\n    # ------------------------------------------------------------ condition\n\n    def cond(self, cc):\n        \"\"\"Evaluate a 4-bit condition code (cccc field of Bcc/Scc/DBcc).\n\n        0=T, 1=F, 2..7 = HI,LS,CC,CS,NE,EQ, 8..13 = VC,VS,PL,MI,GE,LT,\n        14/15 = GT,LE. Flags are read once up front; handlers may have\n        side effects, so nothing here re-reads state mid-evaluation.\n        \"\"\"\n        c, v, z, n = self.c, self.v, self.z, self.n\n        if cc == 0:\n            return True\n        if cc == 1:\n            return False\n        if cc == 2:\n            return not c and not z\n        if cc == 3:\n            return c or z\n        if cc == 4:\n            return not c\n        if cc == 5:\n            return c\n        if cc == 6:\n            return not z\n        if cc == 7:\n            return z\n        if cc == 8:\n            return not v\n        if cc == 9:\n            return v\n        if cc == 10:\n            return not n\n        if cc == 11:\n            return n\n        if cc == 12:\n            return (n and v) or (not n and not v)\n        if cc == 13:\n            return (n and not v) or (not n and v)\n        if cc == 14:\n            return not z and (n == v)\n        return z or (n != v)\n\n    # ------------------------------------------------------------- stepping\n\n    def step(self):\n        # Interrupts have priority over everything, including STOP: a level\n        # higher than the SR mask is what wakes a stopped 68000. On entry,\n        # the mask is raised to the interrupt's level (68000 semantics), so\n        # the handler runs with equal-or-lower levels masked off.\n        if self.pending_ipl > self.ipl_mask:\n            self.stopped = False       # interrupt acknowledgement ends STOP\n            self.exception(24 + self.pending_ipl, level=self.pending_ipl)\n            return\n        if self.stopped:\n            self.cycles += 4\n            return\n        traced = self.t\n        pc0 = self.pc\n        op = self.fetch16()\n        fn = self._dispatch.get(op)\n        if fn is None:\n            fn = self._classify(op)\n            self._dispatch[op] = fn\n        try:\n            fn()\n        except AddressError:\n            # A word/longword access to an odd address is a group-0\n            # address-error exception on the 68008, not a Python\n            # crash. The stacked PC is the faulting instruction.\n            self.exception(V_ADDRESS, pushed_pc=pc0)\n        if traced:\n            self.exception(V_TRACE, pushed_pc=pc0)\n\n    def run(self, slots):\n        target = self.cycles + slots\n        while self.cycles < target:\n            self.step()\n\n    # -------------------------------------------------------- dispatch root\n\n    def _classify(self, op):\n        hi = op >> 12\n        if hi == 0x0:\n            return self._cls_group0(op)\n        if hi == 0x1:\n            return self._op_move(BYTE, op)\n        if hi == 0x2:\n            return self._op_move(LONG, op)\n        if hi == 0x3:\n            return self._op_move(WORD, op)\n        if hi == 0x4:\n            return self._cls_group4(op)\n        if hi == 0x5:\n            return self._cls_group5(op)\n        if hi == 0x6:\n            return functools.partial(self._op_bcc, op)\n        if hi == 0x7:\n            return functools.partial(self._op_moveq, op)\n        if hi == 0x8:\n            return self._cls_group8(op)\n        if hi == 0x9:\n            return self._cls_group9D(op, 'sub')\n        if hi == 0xA:\n            return functools.partial(self._op_lineA, op)\n        if hi == 0xB:\n            return self._cls_groupB(op)\n        if hi == 0xC:\n            return self._cls_groupC(op)\n        if hi == 0xD:\n            return self._cls_group9D(op, 'add')\n        if hi == 0xE:\n            return functools.partial(self._op_shift, op)\n        return functools.partial(self._op_lineF, op)\n\n    def _op_illegal(self, op):\n        self.exception(V_ILLEGAL, pushed_pc=self.pc - 2)\n\n    # ------------------------------------------------------------- group 0\n\n    def _cls_group0(self, op):\n        m, r = (op >> 3) & 7, op & 7\n        if op & 0x0100:                      # bit ops Dn / MOVEP (bit8=1)\n            if m == 1:                        # MOVEP territory\n                return functools.partial(self._op_movep, op)\n            ss = (op >> 6) & 3\n            kind = ['t', 'g', 'c', 's'][ss]\n            return functools.partial(self._op_bitdn, op, kind)\n        sub = (op >> 9) & 7                   # 0 ORI, 1 ANDI, 2 SUBI, 3 ADDI,\n        # 5 EORI, 6 CMPI                       # 4 is unused here\n        if m == 7 and r == 4:                 # immediate to CCR/SR\n            if op in (0x003C, 0x023C, 0x0A3C):\n                return functools.partial(self._op_imm_sr, op, None, 'ccr')\n            if op in (0x007C, 0x027C, 0x0A7C):\n                return functools.partial(self._op_imm_sr, op, None, 'sr')\n            return functools.partial(self._op_illegal, op)\n        if m == 1:\n            return functools.partial(self._op_illegal, op)\n        if sub == 4:                          # immediate bit ops 0x08xx\n            kind = ['t', 'g', 'c', 's'][(op >> 6) & 3]\n            return functools.partial(self._op_bitimm, op, kind)\n        if sub == 6:\n            return functools.partial(self._op_cmpi, op)\n        kind = {0: 'or', 1: 'and', 2: 'sub', 3: 'add', 5: 'eor'}[sub]\n        return functools.partial(self._op_imm_alu, op, kind)\n\n    def _op_imm_sr(self, op, _, target):\n        # Privilege check BEFORE the immediate fetch: the 68000 aborts\n        # the whole instruction, stacking the address of the OPCODE.\n        if target == 'sr' and not self.s:\n            self.exception(V_PRIV, pushed_pc=self.pc - 2)\n            return\n        imm = self.fetch16()\n        kind = {0: 'or', 1: 'and', 2: 'sub', 3: 'add', 5: 'eor'}[(op >> 9) & 7]\n        if target == 'sr':\n            cur = self.sr\n        else:\n            cur = self.ccr\n            imm &= 0x1F\n        if kind == 'or':\n            new = cur | imm\n        elif kind == 'and':\n            new = cur & imm\n        else:\n            new = cur ^ imm\n        if target == 'sr':\n            self.sr = new\n        else:\n            self.ccr = new\n\n    def _imm_word(self, size):\n        if size == LONG:\n            return (self.fetch16() << 16) | self.fetch16()\n        if size == BYTE:\n            return self.fetch16() & 0xFF\n        return self.fetch16()\n\n    def _op_imm_alu(self, op, kind):\n        size = S_1OP[(op >> 6) & 3]           # immediate group: 00=B,01=W,10=L\n        imm = self._imm_word(size)\n        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)\n        dst = self.read_ea(size, ea)\n        mask = MASK[size]\n        if kind == 'sub':\n            res = self._flags_sub(imm, dst, mask)\n        elif kind == 'add':\n            res = self._flags_add(imm, dst, mask)\n        else:\n            res = {'or': imm | dst, 'and': imm & dst, 'eor': imm ^ dst}[kind]\n            self._flags_logic(res, mask)\n        self.write_ea(size, ea, res)\n\n    def _op_cmpi(self, op):\n        size = S_1OP[(op >> 6) & 3]\n        imm = self._imm_word(size)\n        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)\n        dst = self.read_ea(size, ea)\n        self._flags_sub(imm, dst, MASK[size])\n\n    def _op_bitdn(self, op, kind):\n        dn = (op >> 9) & 7\n        m = (op >> 3) & 7\n        size = LONG if m == 0 else BYTE\n        ea = self.ea_resolve(size, m, op & 7)\n        self._bitop(size, self.d[dn], ea, kind)\n\n    def _op_bitimm(self, op, kind):\n        num = (self.fetch16() >> 8) & 0xFF\n        m = (op >> 3) & 7\n        size = LONG if m == 0 else BYTE\n        ea = self.ea_resolve(size, m, op & 7)\n        self._bitop(size, num, ea, kind)\n\n    def _bitop(self, size, num, ea, kind):\n        val = self.read_ea(size, ea)\n        nbits = 8 if size == BYTE else 32\n        bv = 1 << (num % nbits)\n        self.z = 0 if (val & bv) else 1\n        if kind == 't':\n            return\n        if kind == 'c':\n            val &= ~bv\n        elif kind == 'g':\n            val ^= bv\n        else:\n            val |= bv\n        self.write_ea(size, ea, val & MASK[size])\n\n    def _op_movep(self, op):\n        to_reg = not op & 0x0080\n        size = LONG if op & 0x0040 else WORD\n        an = op & 7\n        dn = (op >> 9) & 7\n        addr = (self.a[an] + s16(self.fetch16())) & 0xFFFFFFFF\n        if to_reg:\n            v = 0\n            for i in range(size):\n                v = (v << 8) | self.rd8(addr + 2 * i)\n            self.d[dn] = v & 0xFFFFFFFF\n        else:\n            v = self.d[dn]\n            for i in range(size):\n                self.wr8(addr + 2 * i, (v >> (8 * (size - 1 - i))) & 0xFF)\n\n    # --------------------------------------------------------------- MOVE\n\n    def _op_move(self, size, op):\n        def h():\n            sm, sr_ = (op >> 3) & 7, op & 7\n            dm, dr_ = (op >> 6) & 7, (op >> 9) & 7\n            src = self.ea_resolve(size, sm, sr_)\n            val = self.read_ea(size, src)\n            if dm == 1:                       # MOVEA\n                if size == BYTE:\n                    self._op_illegal(op)\n                    return\n                if size == WORD:\n                    val = s16(val) & 0xFFFFFFFF\n                self.a[dr_] = val & 0xFFFFFFFF\n                return\n            if dm == 7 and dr_ in (2, 3, 4):\n                # Destination mode 7 subcases [C]: absolute .W (reg 0) and\n                # absolute .L (reg 1) are legal MOVE destinations; the\n                # PC-relative forms (reg 2, 3) and immediate (reg 4) are\n                # not. ROM evidence: Minerva ss_int2's interrupt exit is\n                # 13C7 0001 8021 = move.b d7,($18021).L, the ZX8302\n                # acknowledge write - treating abs.L as illegal sent every\n                # frame interrupt into the ROM's illegal-instruction\n                # redirect and nested until the stack overflowed.\n                self._op_illegal(op)\n                return\n            dst = self.ea_resolve(size, dm, dr_)\n            self.write_ea(size, dst, val)\n            self._flags_logic(val, MASK[size])\n        return h\n\n    # ------------------------------------------------------------ group 4\n\n    def _cls_group4(self, op):\n        m = (op >> 3) & 7\n        ss = (op >> 6) & 3\n        nib = (op >> 8) & 0xF\n        if (op & 0xFF00) == 0x4E00:\n            return self._cls_group4E(op)\n        if nib == 0x0:                        # NEGX / MOVE from SR\n            if ss == 3:\n                return functools.partial(self._op_move_sr_from, op, False)\n            return functools.partial(self._op_negx, op)\n        if nib & 1:                           # CHK / LEA: bits 9-8 carry\n            # the *destination register*, not a size, so every ODD\n            # nibble (0x4100, 0x4300, ... 0x4F00) belongs to this\n            # pair. CHK uses ss==2, LEA ss==3; anything else is\n            # illegal on the 68000.\n            if ss == 2:\n                return functools.partial(self._op_chk, op)\n            if ss == 3:\n                return functools.partial(self._op_lea, op)\n            return functools.partial(self._op_illegal, op)\n        if nib == 0x2:                         # CLR (0x42C0 = MOVE CCR, 68010)\n            return functools.partial(self._op_clr, op)\n        if nib == 0x4:                         # NEG / MOVE to CCR\n            if ss == 3:\n                return functools.partial(self._op_move_sr_to, op, True)\n            return functools.partial(self._op_neg, op)\n        if nib == 0x6:                         # NOT / MOVE to SR\n            if ss == 3:\n                return functools.partial(self._op_move_sr_to, op, False)\n            return functools.partial(self._op_not, op)\n        if nib == 0x8:                         # NBCD/SWAP/PEA/EXT/MOVEM-store\n            if ss == 0:\n                return functools.partial(self._op_nbcd, op)\n            if ss == 1:\n                if m == 0:\n                    return functools.partial(self._op_swap, op)\n                return functools.partial(self._op_pea, op)\n            if m == 0:\n                return functools.partial(self._op_ext, op, WORD if ss == 2 else LONG)\n            return functools.partial(self._op_movem, op, True)\n        if nib == 0xA:                         # TST / TAS (0x4AFC = ILLEGAL)\n            if op == 0x4AFC:\n                return functools.partial(self._op_illegal, op)\n            if ss == 3:\n                return functools.partial(self._op_tas, op)\n            return functools.partial(self._op_tst, op)\n        if nib == 0xC:                         # MOVEM load\n            if ss in (2, 3):\n                return functools.partial(self._op_movem, op, False)\n            return functools.partial(self._op_illegal, op)\n        return functools.partial(self._op_illegal, op)\n\n    def _cls_group4E(self, op):\n        if 0x4E50 <= op <= 0x4E57:\n            return functools.partial(self._op_link, op)\n        if 0x4E58 <= op <= 0x4E5F:\n            return functools.partial(self._op_unlk, op)\n        if 0x4E60 <= op <= 0x4E67:\n            return functools.partial(self._op_moveusp, op, True)\n        if 0x4E68 <= op <= 0x4E6F:\n            return functools.partial(self._op_moveusp, op, False)\n        if op == 0x4E70:\n            return functools.partial(self._op_reset, op)\n        if op == 0x4E71:\n            return functools.partial(self._op_nop, op)\n        if 0x4E40 <= op <= 0x4E4F:            # TRAP #0..15\n            return functools.partial(self._op_trap, op)\n        if op == 0x4E72:\n            return functools.partial(self._op_stop, op)\n        if op == 0x4E73:\n            return functools.partial(self._op_rte, op)\n        if op == 0x4E75:\n            return functools.partial(self._op_rts, op)\n        if op == 0x4E76:\n            return functools.partial(self._op_trapv, op)\n        if op == 0x4E77:\n            return functools.partial(self._op_rtr, op)\n        if (op & 0xFFC0) == 0x4E80 and ((op >> 3) & 7) != 1:\n            return functools.partial(self._op_jsr, op)\n        if (op & 0xFFC0) == 0x4EC0 and ((op >> 3) & 7) != 1:\n            return functools.partial(self._op_jmp, op)\n        return functools.partial(self._op_illegal, op)\n\n    def _op_negx(self, op):\n        size = S_1OP[(op >> 6) & 3]\n        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)\n        val = self.read_ea(size, ea)\n        mask = MASK[size]\n        res = (-val - self.x) & mask\n        self.c = 0 if (val == 0 and self.x == 0) else 1\n        self.x = self.c\n        self.v = 1 if (val & (mask >> 1) + 1) and (res & (mask >> 1) + 1) else 0\n        self.n = 1 if res & ((mask >> 1) + 1) else 0\n        self.z = 0 if res else self.z\n        self.write_ea(size, ea, res)\n\n    def _op_clr(self, op):\n        size = S_1OP[(op >> 6) & 3]\n        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)\n        self.write_ea(size, ea, 0)\n        self._flags_logic(0, MASK[size])\n\n    def _op_neg(self, op):\n        size = S_1OP[(op >> 6) & 3]\n        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)\n        val = self.read_ea(size, ea)\n        self._flags_sub(val, 0, MASK[size])\n        self.x = self.c\n        self.write_ea(size, ea, (-val) & MASK[size])\n\n    def _op_not(self, op):\n        # NOT <ea>: logical complement. C and V are always cleared;\n        # X is NOT affected (unlike NEG).\n        size = S_1OP[(op >> 6) & 3]\n        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)\n        val = self.read_ea(size, ea)\n        res = (~val) & MASK[size]\n        self._flags_logic(res, MASK[size])\n        self.write_ea(size, ea, res)\n\n    def _op_swap(self, op):\n        r = op & 7\n        self.d[r] = ((self.d[r] & 0xFFFF) << 16) | ((self.d[r] >> 16) & 0xFFFF)\n        self._flags_logic(self.d[r], 0xFFFFFFFF)\n\n    def _op_pea(self, op):\n        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)\n        self.push32(ea[1] & 0xFFFFFFFF)\n\n    def _op_nbcd(self, op):\n        ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)\n        val = self.read_ea(BYTE, ea)\n        lo = ((val >> 4) & 0x0F) * 10 + (val & 0x0F)\n        res = (0 - lo - self.x) % 100\n        res = ((res // 10) << 4) | (res % 10)\n        self.z = 0 if res else self.z\n        self.c = 0 if (lo == 0 and self.x == 0) else 1\n        self.x = self.c\n        self.write_ea(BYTE, ea, res)\n\n    def _op_ext(self, op, size):\n        r = op & 7\n        if size == WORD:\n            v = self.d[r] & 0xFF\n            self.d[r] = (self.d[r] & 0xFFFF0000) | (0xFF00 if v & 0x80 else 0) | v\n            self._flags_logic(self.d[r] & 0xFFFF, 0xFFFF)\n        else:\n            v = self.d[r] & 0xFFFF\n            self.d[r] = (0xFFFF0000 if v & 0x8000 else 0) | v\n            self._flags_logic(self.d[r], 0xFFFFFFFF)\n\n    def _op_movem(self, op, store):\n        \"\"\"MOVEM register<->memory block move.\n\n        The 16-bit register mask is a bitmap: bit i = D_i for i<8, A_(i-8)\n        otherwise. A7 is never transferred by MOVEM (mask bit 15 is\n        ignored); our loops simply never see it set for A7 in practice.\n        Order rules that trip real implementations, both implemented here:\n          - control-mode predecrement -(An) STORE walks registers A6..D0\n            (descending), decrementing An once per register, so the first\n            register listed lands at the lowest address;\n          - -(An) LOAD walks D0..A6 (ascending), decrementing An before\n            each fetch;\n          - all other modes walk D0..A6 ascending from the base address.\n        \"\"\"\n        size = LONG if op & 0x0040 else WORD\n        mask = self.fetch16()\n        m, reg = (op >> 3) & 7, op & 7\n        if store:\n            if m == 3:\n                self._op_illegal(op)\n                return\n            if m == 4:                        # -(An): reversed mask, desc order\n                # [C] The -(An) register mask is BIT-REVERSED (bit 15 = D0\n                # ... bit 0 = A7) and registers transfer in DESCENDING order\n                # (A7..D0), decrementing An before each transfer. ROM\n                # evidence: Minerva mt_trap entry is 48E7 0106 =\n                # movem.l d7/a5-a6,-(sp) (0106 is the bit-reversal of 6080)\n                # and its exit pops 4CDF 6080 = movem.l (sp)+,d7/a5-a6.\n                # Decoding 0106 with the normal layout pushed D1/D2/A0,\n                # so the exit loaded A5 with a stale D2 (RAM-test pattern\n                # 0x4C024C02) and the boot died in ss_init's A5 arithmetic.\n                rm = bitrev16(mask)\n                addr = self.a[reg]\n                for i in range(15, -1, -1):\n                    if rm & (1 << i):\n                        v = self.a[i - 8] if i >= 8 else self.d[i]\n                        addr = (addr - size) & 0xFFFFFFFF\n                        if size == WORD:\n                            self.wr16(addr, v & 0xFFFF)\n                        else:\n                            self.wr32(addr, v)\n                self.a[reg] = addr\n                return\n            ea = self.ea_resolve(size, m, reg)\n            if ea[0] != 'm':\n                self._op_illegal(op)\n                return\n            addr = ea[1]\n            for i in range(16):\n                if mask & (1 << i):\n                    v = self.a[i - 8] if i >= 8 else self.d[i]\n                    if size == WORD:\n                        self.wr16(addr, v & 0xFFFF)\n                        addr += 2\n                    else:\n                        self.wr32(addr, v)\n                        addr += 4\n            if m == 3:\n                # [C] postincrement MOVEM advances An by the TOTAL\n                # transferred (count*size), not one operand. PM.ROM\n                # EXITTRAP ($392, MOVEM.L (A7)+,D7/A5-6) leaves A7\n                # 8 bytes short otherwise and the following RTE jumps\n                # to garbage.\n                self.a[reg] = addr & 0xFFFFFFFF\n        else:\n            if m == 4:                        # -(An): reversed mask, desc order\n                rm = bitrev16(mask)\n                addr = self.a[reg]\n                for i in range(15, -1, -1):\n                    if rm & (1 << i):\n                        addr = (addr - size) & 0xFFFFFFFF\n                        if size == WORD:\n                            v = s16(self.rd16(addr))\n                        else:\n                            v = self.rd32(addr)\n                        if i >= 8:\n                            self.a[i - 8] = v & 0xFFFFFFFF\n                        else:\n                            self.d[i] = v & 0xFFFFFFFF\n                self.a[reg] = addr\n            else:\n                ea = self.ea_resolve(size, m, reg)\n                if ea[0] != 'm':\n                    self._op_illegal(op)\n                    return\n                addr = ea[1]\n                for i in range(16):\n                    if mask & (1 << i):\n                        if size == WORD:\n                            v = s16(self.rd16(addr))\n                            addr += 2\n                        else:\n                            v = self.rd32(addr)\n                            addr += 4\n                        if i >= 8:\n                            self.a[i - 8] = v & 0xFFFFFFFF\n                        else:\n                            self.d[i] = v & 0xFFFFFFFF\n                if m == 3:\n                    # [C] postincrement advances An by the full block\n                    self.a[reg] = addr & 0xFFFFFFFF\n\n    def _op_move_sr_from(self, op, ccr):\n        if not ccr and not self.s:\n            # stack the faulting OPCODE address; no side effects.\n            self.exception(V_PRIV, pushed_pc=self.pc - 2)\n            return\n        if (op & 0x38) == 0x08:               # An destination illegal\n            self._op_illegal(op)\n            return\n        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)\n        if ea[0] == 'a':\n            self._op_illegal(op)\n            return\n        self.write_ea(WORD, ea, self.ccr if ccr else self.sr)\n\n    def _op_move_sr_to(self, op, ccr):\n        if not ccr and not self.s:\n            self.exception(V_PRIV, pushed_pc=self.pc - 2)\n            return\n        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)\n        val = self.read_ea(WORD, ea)\n        if ccr:\n            self.ccr = val\n        else:\n            self.sr = val\n\n    def _op_chk(self, op):\n        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)\n        val = self.read_ea(WORD, ea)\n        reg = (op >> 9) & 7\n        self.n = 1 if val & 0x8000 else 0\n        if s16(val) < 0 or s16(val) > s16(self.d[reg] & 0xFFFF):\n            self.exception(V_CHK, pushed_pc=self.pc - 2)\n\n    def _op_lea(self, op):\n        if (op >> 3) & 7 in (0, 1):\n            self._op_illegal(op)\n            return\n        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)\n        self.a[(op >> 9) & 7] = ea[1] & 0xFFFFFFFF\n\n    def _op_tst(self, op):\n        size = S_1OP[(op >> 6) & 3]\n        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)\n        self._flags_logic(self.read_ea(size, ea), MASK[size])\n\n    def _op_tas(self, op):\n        ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)\n        val = self.read_ea(BYTE, ea)\n        self._flags_logic(val, 0xFF)\n        self.write_ea(BYTE, ea, val | 0x80)\n\n    def _op_link(self, op):\n        # LINK An,#<displacement>: push An, An = SP, SP -= displacement.\n        # The displacement is a sign-extended 16-bit word in the extension;\n        # it is a multiple of 2 (the stack stays word-aligned).\n        r = op & 7\n        disp = s16(self.fetch16())\n        self.push32(self.a[r])\n        self.a[r] = self.a[7]\n        # SP advances by the SIGNED displacement: negative values allocate\n        # the frame, positive values are legal but rare.\n        self.a[7] = (self.a[7] + disp) & 0xFFFFFFFF\n\n    def _op_unlk(self, op):\n        r = op & 7\n        self.a[7] = self.a[r]\n        self.a[r] = self.pop32()\n\n    def _op_moveusp(self, op, to_usp):\n        if not self.s:\n            self.exception(V_PRIV, pushed_pc=self.pc - 2)\n            return\n        r = op & 7\n        if to_usp:\n            self.usp = self.a[r]\n        else:\n            self.a[r] = self.usp\n\n    def _op_reset(self, op):\n        if not self.s:\n            self.exception(V_PRIV, pushed_pc=self.pc - 2)\n            return\n        if hasattr(self.bus, 'reset_devices'):\n            self.bus.reset_devices()\n\n    def _op_nop(self, op):\n        pass\n\n    def _op_trap(self, op):\n        self.exception(V_TRAP0 + (op & 0xF))\n\n    def _op_stop(self, op):\n        if not self.s:\n            self.exception(V_PRIV, pushed_pc=self.pc - 2)\n            return\n        self.sr = self.fetch16()\n        self.stopped = True\n\n    def _op_rte(self, op):\n        if not self.s:\n            self.exception(V_PRIV, pushed_pc=self.pc - 2)\n            return\n        sr = self.pop16()\n        pc = self.pop32()\n        self.sr = sr\n        self.pc = pc\n\n    def _op_rts(self, op):\n        self.pc = self.pop32()\n\n    def _op_rtr(self, op):\n        self.ccr = self.pop16()\n        self.pc = self.pop32()\n\n    def _op_trapv(self, op):\n        if self.v:\n            self.exception(V_TRAPV, pushed_pc=self.pc - 2)\n\n    def _op_jsr(self, op):\n        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)\n        self.push32(self.pc)\n        self.pc = ea[1] & 0xFFFFFFFF\n\n    def _op_jmp(self, op):\n        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)\n        self.pc = ea[1] & 0xFFFFFFFF\n\n    # ------------------------------------------------------------ group 5\n\n    def _cls_group5(self, op):\n        if (op & 0x00C0) == 0x00C0:           # ss=11: Scc / DBcc\n            if (op >> 3) & 7 == 1:\n                return functools.partial(self._op_dbcc, op)\n            return functools.partial(self._op_scc, op)\n        if op & 0x0100:                       # SUBQ\n            return functools.partial(self._op_q, op, False)\n        return functools.partial(self._op_q, op, True)   # ADDQ\n\n    def _op_q(self, op, add):\n        data = ((op >> 9) & 7) or 8\n        size = S_1OP[(op >> 6) & 3]\n        m, reg = (op >> 3) & 7, op & 7\n        if m == 1:                            # to An: no flags, whole reg\n            if add:\n                self.a[reg] = (self.a[reg] + data) & 0xFFFFFFFF\n            else:\n                self.a[reg] = (self.a[reg] - data) & 0xFFFFFFFF\n            return\n        ea = self.ea_resolve(size, m, reg)\n        val = self.read_ea(size, ea)\n        mask = MASK[size]\n        if add:\n            res = self._flags_add(data, val, mask)\n        else:\n            res = self._flags_sub(data, val, mask)\n        self.x = self.c\n        self.write_ea(size, ea, res)\n\n    def _op_scc(self, op):\n        cc = (op >> 8) & 0xF\n        ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)\n        self.write_ea(BYTE, ea, 0xFF if self.cond(cc) else 0)\n\n    def _op_dbcc(self, op):\n        # [C] DBcc's 16-bit displacement is measured from the ADDRESS\n        # OF THE EXTENSION WORD (not from the following instruction,\n        # as Bcc is): \"DBF Dn,self\" therefore encodes as FFFE. Verified\n        # against Minerva's TIMER-style delay loops (51CF FFFE at $42C,\n        # self-loop) and the JM listing's \"041A TIMER3 DBF D0,TIMER3\".\n        cc = (op >> 8) & 0xF\n        r = op & 7\n        off = s16(self.fetch16())\n        if not self.cond(cc):\n            v = (self.d[r] - 1) & 0xFFFF\n            self.d[r] = (self.d[r] & 0xFFFF0000) | v\n            if v != 0xFFFF:\n                self.pc = (self.pc - 2 + off) & 0xFFFFFFFF\n\n    # ------------------------------------------------------ group 6 (Bcc)\n\n    def _op_bcc(self, op):\n        \"\"\"Bcc/BSR with the two 68000 displacement forms.\n\n        [C] The displacement base is the word immediately FOLLOWING the\n        opcode word — for the 8-bit form that is simply PC-after-opcode;\n        for the 16-bit form it is the ADDRESS OF THE EXTENSION WORD\n        (i.e. PC-after-opcode again), NOT the word after it. Verified\n        against PM's BRA.W at $50 (ext 00E8 -> $13A = CHKRAMEX, whose\n        TST.L bytes match the JM listing) and BEQ.W at $140 (ext FF12 ->\n        $54, a SUBI/BNE/ADDQ/RTE exception tail); executing either with\n        a +2 base lands mid-instruction. DBcc uses the same base.\n\n        Branch targets are NOT pc-relative to the instruction end: the\n        8-bit and 16-bit forms share the base rule above.\n        \"\"\"\n        cc = (op >> 8) & 0xF\n        off = op & 0xFF\n        base = self.pc                        # word after the opcode\n        if off == 0:\n            off = s16(self.fetch16())\n        else:\n            off = s8(off)\n        if cc == 1:                           # BSR\n            self.push32(self.pc)              # return addr = instruction end\n            self.pc = (base + off) & 0xFFFFFFFF\n            return\n        if self.cond(cc):\n            self.pc = (base + off) & 0xFFFFFFFF\n\n    # ---------------------------------------------------------- group 7\n\n    def _op_moveq(self, op):\n        if op & 0x0100:\n            self._op_illegal(op)\n            return\n        v = s8(op & 0xFF) & 0xFFFFFFFF\n        self.d[(op >> 9) & 7] = v\n        self._flags_logic(v, 0xFFFFFFFF)\n\n    # ------------------------------------------------------------ group 8\n\n    def _cls_group8(self, op):\n        ss = (op >> 6) & 3\n        m = (op >> 3) & 7\n        dirbit = (op >> 8) & 1\n        if ss == 3:                           # DIVU / DIVS\n            return functools.partial(self._op_div, op, bool(dirbit))\n        if dirbit and ss == 0 and m in (0, 4):   # SBCD\n            return functools.partial(self._op_bcd, op, False)\n        if dirbit:\n            return functools.partial(self._op_dir, op, 'or')\n        return functools.partial(self._op_ea_dn, op, 'or')\n\n    # --------------------------------------------------------- groups 9/D\n\n    def _cls_group9D(self, op, kind):\n        ss = (op >> 6) & 3\n        m = (op >> 3) & 7\n        dirbit = (op >> 8) & 1\n        if ss == 3:                           # ADDA/SUBA (bit8: W/L)\n            return functools.partial(self._op_adda, op, kind)\n        if dirbit and m in (0, 1):            # ADDX / SUBX (memory form\n            # is mode 001 - An direct is illegal for ADD Dn,<ea> and the\n            # 68000 repurposes it for ADDX/SUBX -(Ay),-(Ax). Mode 100 is\n            # the legal ADD.L Dn,-(An). ROM evidence: Minerva 1.98a1 ROM1\n            # $42C2 = DFA1 = ADD.L D7,-(A1) (SuperBASIC bv bunch-chain\n            # walk) decoded as ADDX decremented A7 4 bytes per loop\n            # iteration; the leaked supervisor stack made the block's\n            # final RTE pop PC $43F00000 and the boot died in an illegal-\n            # instruction loop. [C]\n            return functools.partial(self._op_addx, op, kind == 'add')\n        if dirbit:\n            return functools.partial(self._op_dir, op, kind)\n        return functools.partial(self._op_ea_dn, op, kind)\n\n    def _op_ea_dn(self, op, kind):\n        size = S_1OP[(op >> 6) & 3]\n        dn = (op >> 9) & 7\n        # Mode 1 (An) is a legal *source* for the data ALU groups:\n        # SUB.L A6,D0 = 0x908E reads the full register. Only An as a\n        # destination is illegal, handled in _op_dir.\n        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)\n        val = self.read_ea(size, ea)\n        reg = self.d[dn] & MASK[size]\n        mask = MASK[size]\n        if kind == 'cmp':\n            self._flags_sub(val, reg, mask)\n            return\n        if kind == 'add':\n            res = self._flags_add(val, reg, mask)\n            self.x = self.c\n        elif kind == 'sub':\n            res = self._flags_sub(val, reg, mask)\n            self.x = self.c\n        else:\n            res = {'or': val | reg, 'and': val & reg}[kind]\n            self._flags_logic(res, mask)\n        self.d[dn] = (self.d[dn] & ~mask) | res\n\n    def _op_dir(self, op, kind):\n        size = S_1OP[(op >> 6) & 3]\n        dn = (op >> 9) & 7\n        m, reg = (op >> 3) & 7, op & 7\n        if m == 1:\n            self._op_illegal(op)\n            return\n        val = self.d[dn] & MASK[size]\n        ea = self.ea_resolve(size, m, reg)\n        dst = self.read_ea(size, ea)\n        mask = MASK[size]\n        if kind == 'add':\n            res = self._flags_add(val, dst, mask)\n            self.x = self.c\n        elif kind == 'sub':\n            res = self._flags_sub(val, dst, mask)\n            self.x = self.c\n        else:\n            res = {'or': val | dst, 'and': val & dst, 'eor': val ^ dst}[kind]\n            self._flags_logic(res, mask)\n        self.write_ea(size, ea, res)\n\n    def _op_adda(self, op, kind):\n        size = LONG if op & 0x0100 else WORD\n        an = (op >> 9) & 7\n        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)\n        val = self.read_ea(size, ea)\n        if size == WORD:\n            val = s16(val) & 0xFFFFFFFF\n        if kind == 'add':\n            self.a[an] = (self.a[an] + val) & 0xFFFFFFFF\n        else:\n            self.a[an] = (self.a[an] - val) & 0xFFFFFFFF\n\n    def _op_addx(self, op, add):\n        \"\"\"ADDX/SUBX with the two modes: register-register or memory-memory.\n\n        In memory mode both An are PREdecremented (unlike normal -(An)\n        addressing, which the EA resolver would handle) before each byte,\n        so the operands stream backwards - the standard multi-precision\n        idiom. Z is only CLEARED by a non-zero result (never set), so a\n        multi-word compare chain can test Z once at the end.\n        \"\"\"\n        size = S_1OP[(op >> 6) & 3]\n        rx, ry = (op >> 9) & 7, op & 7\n        mode = (op >> 3) & 7\n        mask = MASK[size]\n        if mode == 0:\n            dx = self.d[rx] & mask\n            dy = self.d[ry] & mask\n        else:\n            self.a[rx] = (self.a[rx] - size) & 0xFFFFFFFF\n            self.a[ry] = (self.a[ry] - size) & 0xFFFFFFFF\n            dx = self._rd(size, self.a[rx])\n            dy = self._rd(size, self.a[ry])\n        sb = (mask >> 1) + 1\n        if add:\n            raw = dx + dy + self.x\n            self.c = 1 if raw > mask else 0\n            self.v = 1 if (dx & sb) == (dy & sb) and ((raw & sb) != (dx & sb)) else 0\n        else:\n            raw = dx - dy - self.x\n            self.c = 1 if (dx & mask) < ((dy & mask) + self.x) else 0\n            self.v = 1 if (dx & sb) != (dy & sb) and ((raw & sb) != (dx & sb)) else 0\n        res = raw & mask\n        self.x = self.c\n        self.n = 1 if res & sb else 0\n        self.z = 0 if res else self.z\n        if mode == 0:\n            self.d[rx] = (self.d[rx] & ~mask) | res\n        else:\n            self._wr(size, self.a[rx], res)\n\n    def _op_bcd(self, op, add):\n        rx, ry = (op >> 9) & 7, op & 7\n        mode = (op >> 3) & 7\n        if mode == 0:\n            dx = self.d[rx] & 0xFF\n            dy = self.d[ry] & 0xFF\n        else:\n            self.a[rx] = (self.a[rx] - 1) & 0xFFFFFFFF\n            self.a[ry] = (self.a[ry] - 1) & 0xFFFFFFFF\n            dx = self.rd8(self.a[rx])\n            dy = self.rd8(self.a[ry])\n        if add:\n            lo = (dx & 0x0F) + (dy & 0x0F) + self.x\n            hi = (dx >> 4) + (dy >> 4)\n            if lo > 9:\n                lo -= 10\n                hi += 1\n            if hi > 9:\n                hi -= 10\n                self.c = self.x = 1\n            else:\n                self.c = self.x = 0\n        else:\n            lo = (dx & 0x0F) - (dy & 0x0F) - self.x\n            hi = (dx >> 4) - (dy >> 4)\n            if lo < 0:\n                lo += 10\n                hi -= 1\n            if hi < 0:\n                hi += 10\n                self.c = self.x = 1\n            else:\n                self.c = self.x = 0\n        res = ((hi & 0x0F) << 4) | (lo & 0x0F)\n        self.z = 0 if res else self.z\n        self.n = 1 if res & 0x80 else 0\n        self.v = 0\n        if mode == 0:\n            self.d[rx] = (self.d[rx] & 0xFFFFFF00) | res\n        else:\n            self.wr8(self.a[rx], res)\n\n    def _op_cmpm(self, op):\n        size = S_1OP[(op >> 6) & 3]\n        rx, ry = (op >> 9) & 7, op & 7\n        ax, ay = self.a[rx], self.a[ry]\n        self.a[rx] = (ax + size) & 0xFFFFFFFF\n        self.a[ry] = (ay + size) & 0xFFFFFFFF\n        vx = self._rd(size, ax)\n        vy = self._rd(size, ay)\n        self._flags_sub(vx, vy, MASK[size])\n\n    def _op_div(self, op, signed):\n        \"\"\"DIVU/DIVS.W <ea>,Dn: 32-bit dividend, 16-bit divisor.\n\n        Result: quotient in the low word, remainder in the high word\n        (remainder carries the dividend's sign for DIVS). Overflow (V=1,\n        operands unchanged) when the quotient does not fit 16 bits.\n        Division by zero raises the trap immediately, per the PRM.\n        \"\"\"\n        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)\n        src = self.read_ea(WORD, ea)\n        dn = (op >> 9) & 7\n        if src == 0:\n            self.exception(V_ZERODIV, pushed_pc=self.pc - 2)\n            return\n        dst = self.d[dn]\n        if signed:\n            num, den = s32(dst), s16(src)\n            q = abs(num) // abs(den)\n            if (num < 0) != (den < 0):\n                q = -q\n            r = num - q * den\n            if q > 0x7FFF or q < -0x8000:\n                self.v = 1\n                return\n            self.d[dn] = ((r & 0xFFFF) << 16) | (q & 0xFFFF)\n            self.z = 1 if q == 0 else 0\n            self.n = 1 if q & 0x8000 else 0\n        else:\n            q, r = divmod(dst & 0xFFFFFFFF, src)\n            if q > 0xFFFF:\n                self.v = 1\n                return\n            self.d[dn] = ((r & 0xFFFF) << 16) | (q & 0xFFFF)\n            self.z = 1 if q == 0 else 0\n            self.n = 1 if q & 0x8000 else 0\n        self.c = self.v = 0\n\n    # ------------------------------------------------------------ group B\n\n    def _cls_groupB(self, op):\n        ss = (op >> 6) & 3\n        m = (op >> 3) & 7\n        dirbit = (op >> 8) & 1\n        if ss == 3:                            # CMPA\n            return functools.partial(self._op_cmpa, op)\n        if not dirbit:                         # CMP <ea>,Dn\n            return functools.partial(self._op_ea_dn, op, 'cmp')\n        if m == 1:                             # CMPM\n            return functools.partial(self._op_cmpm, op)\n        return functools.partial(self._op_dir, op, 'eor')   # EOR Dn,<ea>\n\n    def _op_cmpa(self, op):\n        size = LONG if op & 0x0100 else WORD\n        an = (op >> 9) & 7\n        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)\n        val = self.read_ea(size, ea)\n        if size == WORD:\n            val = s16(val) & 0xFFFFFFFF\n        self._flags_sub(val, self.a[an] & 0xFFFFFFFF, 0xFFFFFFFF)\n\n    # ------------------------------------------------------------ group C\n\n    def _cls_groupC(self, op):\n        ss = (op >> 6) & 3\n        m = (op >> 3) & 7\n        dirbit = (op >> 8) & 1\n        if ss == 3 and not dirbit:             # MULU\n            return functools.partial(self._op_mul, op, False)\n        if ss == 3 and dirbit:                 # MULS\n            return functools.partial(self._op_mul, op, True)\n        if dirbit and ss == 0 and m in (0, 4):  # ABCD\n            return functools.partial(self._op_bcd, op, True)\n        if (op & 0xF1F8) == 0xC140:\n            return functools.partial(self._op_exg, op, 'dd')\n        if (op & 0xF1F8) == 0xC148:\n            return functools.partial(self._op_exg, op, 'aa')\n        if (op & 0xF1F8) == 0xC188:\n            return functools.partial(self._op_exg, op, 'da')\n        if dirbit:\n            return functools.partial(self._op_dir, op, 'and')\n        return functools.partial(self._op_ea_dn, op, 'and')\n\n    def _op_mul(self, op, signed):\n        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)\n        src = self.read_ea(WORD, ea)\n        dn = (op >> 9) & 7\n        dst = self.d[dn] & 0xFFFF\n        res = (s16(src) * s16(dst)) if signed else (src * dst)\n        self.d[dn] = res & 0xFFFFFFFF\n        self.z = 1 if res == 0 else 0\n        self.n = 1 if res & 0x80000000 else 0\n        self.c = self.v = 0\n\n    def _op_exg(self, op, which):\n        rx, ry = (op >> 9) & 7, op & 7\n        if which == 'dd':\n            self.d[rx], self.d[ry] = self.d[ry], self.d[rx]\n        elif which == 'aa':\n            self.a[rx], self.a[ry] = self.a[ry], self.a[rx]\n        else:\n            self.d[rx], self.a[ry] = self.a[ry], self.d[rx]\n\n    # ---------------------------------------------------------- group E\n\n    _MEMSHIFT = {0: 'ASR', 1: 'ASL', 2: 'LSR', 3: 'LSL',\n                 4: 'ROXR', 5: 'ROXL', 6: 'ROR', 7: 'ROL'}\n\n    def _op_shift(self, op):\n        if (op >> 6) & 3 == 3:                 # memory form (word, count 1)\n            name = self._MEMSHIFT[(op >> 8) & 7]\n            ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)\n            val = self.read_ea(WORD, ea)\n            self.write_ea(WORD, ea, self._shift_do(name, val, 1, WORD))\n            return\n        size = S_1OP[(op >> 6) & 3]\n        left = op & 0x0100\n        rotx = op & 0x0010\n        logical = op & 0x0008\n        if left:\n            name = 'LSL' if logical else 'ASL'\n            if rotx:\n                name = 'ROL' if logical else 'ROXL'\n        else:\n            name = 'LSR' if logical else 'ASR'\n            if rotx:\n                name = 'ROR' if logical else 'ROXR'\n        if op & 0x0020:                        # count in register\n            count = self.d[(op >> 9) & 7] & 0x3F\n        else:\n            count = ((op >> 9) & 7) or 8\n        r = op & 7\n        val = self.d[r] & MASK[size]\n        self.d[r] = (self.d[r] & ~MASK[size]) | self._shift_do(name, val, count, size)\n\n    def _shift_do(self, name, val, count, size):\n        \"\"\"Apply one shift/rotate and set flags. `count` is pre-masked.\n\n        Flag rules (PRM):\n        - C/X take the LAST bit shifted out for ASx/LSx and ROX;\n          for ROL/ROR, C copies the wrapped bit and X is NOT touched\n          (only the ROX family feeds X).\n        - ASL V: set if the sign changed at any step. LSx clear V.\n        ROM evidence (core bug 14): Minerva 1.98a1's int2 dispatch at\n        $6C0 is LSL.B #4,D7 on the $18021 pending value; C must be the\n        last bit shifted out, else the frame interrupt dispatches as\n        EXTERNAL and acks the wrong bit (interrupt storm). ROM\n        evidence (core bug 15): ii_drive's verlp I2C validate loop\n        counts nine iterations through X with ROXL.B #2 while ROL/ROR\n        waste time; if ROL/ROR also set X, X sticks at 1 and boot hangs\n        in verlp forever.\n        \"\"\"\n        mask = MASK[size]\n        width = mask.bit_length() - 1         # 7 / 15 / 31\n        w = width + 1                         # 8 / 16 / 32\n        if count == 0:\n            self._flags_logic(val, mask)\n            return val\n        sb = 1 << width\n        if name == 'ASL':\n            # C/X = the LAST bit shifted out: bit (w - count) of the\n            # original value for count <= w, else 0.\n            res = val << count\n            if count <= w:\n                self.c = (val >> (w - count)) & 1\n            else:\n                self.c = 0\n            self.x = self.c\n            res &= mask\n            # V: set if the sign bit changes at any of the steps\n            signs = [(val >> (width - i)) & 1\n                     for i in range(min(count, w + 1))]\n            if count > w + 1:\n                signs.append(0)\n            signs.append((res >> width) & 1)\n            self.v = 0 if all(b == signs[0] for b in signs) else 1\n            self._setnz(res, mask)\n            return res\n        if name == 'ASR':\n            sv = s8(val) if size == BYTE else (s16(val) if size == WORD else s32(val))\n            self.c = (sv >> (count - 1)) & 1\n            self.x = self.c\n            res = (sv >> count) & mask\n            self.v = 0\n            self._setnz(res, mask)\n            return res\n        if name == 'LSL':\n            # C/X = the LAST bit shifted out, like ASL.\n            res = val << count\n            if count <= w:\n                self.c = (val >> (w - count)) & 1\n            else:\n                self.c = 0\n            self.x = self.c\n            res &= mask\n            self.v = 0\n            self._setnz(res, mask)\n            return res\n        if name == 'LSR':\n            self.c = (val >> (count - 1)) & 1\n            self.x = self.c\n            res = (val >> count) & mask\n            self.v = 0\n            self._setnz(res, mask)\n            return res\n        if name == 'ROXL':\n            v = (val & mask) | (self.x << w)\n            sh = count % (w + 1)\n            if sh:\n                v = ((v << sh) | (v >> (w + 1 - sh))) & ((1 << (w + 1)) - 1)\n            self.x = self.c = (v >> w) & 1\n            res = v & mask\n            self.v = 0\n            self._setnz(res, mask)\n            return res\n        if name == 'ROXR':\n            v = (val & mask) | (self.x << w)\n            sh = count % (w + 1)\n            if sh:\n                v = ((v >> sh) | (v << (w + 1 - sh))) & ((1 << (w + 1)) - 1)\n            # After the 9/17/33-bit rotation the bit shifted out last\n            # (the new C and X) sits at bit w; the result is the rest.\n            self.x = self.c = (v >> w) & 1\n            res = v & mask\n            self.v = 0\n            self._setnz(res, mask)\n            return res\n        if name == 'ROL':\n            sh = count % w\n            res = (((val << sh) | (val >> (w - sh))) & mask) if sh else val\n            # C = the LAST bit rotated out of the MSB (PRM), which is\n            # original bit (w - sh); cleared when the count is zero.\n            self.c = ((val >> (w - sh)) & 1) if sh else 0\n            # X is NOT affected by ROL/ROR (PRM); only the ROX family\n            # feeds X (see docstring, core bug 15).\n            self.v = 0\n            self._setnz(res, mask)\n            return res\n        # ROR\n        sh = count % w\n        res = (((val >> sh) | (val << (w - sh))) & mask) if sh else val\n        # C = the LAST bit rotated out of the LSB: original bit (sh-1);\n        # cleared when the count is zero (PRM).\n        self.c = ((val >> (sh - 1)) & 1) if sh else 0\n        # X unaffected (see ROL note, core bug 15)\n        self.v = 0\n        self._setnz(res, mask)\n        return res\n\n    # --------------------------------------------------- line-A/F, traps\n\n    def _op_lineA(self, op):\n        self.exception(V_LINEA, pushed_pc=self.pc - 2)\n\n    def _op_lineF(self, op):\n        self.exception(V_LINEF, pushed_pc=self.pc - 2)\n\n    def trap(self, n):\n        self.exception(V_TRAP0 + (n & 0xF))\n","file_size_bytes":58858,"returned_bytes":58858,"offset":0,"lines_read":1553,"was_truncated":false,"total_lines":1553,"next_offset":null}
+"""68008 CPU core for the Sinclair QL emulator.
+
+House pattern (docs/ql/design-spec.md §4.1): standalone single-file core,
+table-driven dispatch. The dispatch table is a lazy memo of per-opcode
+bound handlers: the first execution of an opcode word resolves it through
+the classify tree and caches a partially-applied handler, so subsequent
+executions cost a single dict hit.
+
+Timing is expressed in 4-cycle bus slots [S]: every byte read or written
+costs one slot. QL DRAM/video contention is applied by the scheduler, not
+here. The 68008 is internally a 68000 with a byte-wide bus and (on the QL)
+a 20-bit address bus: byte-serialized accesses, big-endian, word-aligned.
+
+Opcode field conventions used below (per the MC68000 PRM):
+  - ALU groups (0,1,2,3,5,7,8,9,B,C,D): ss bits 00=L, 01=B, 10=W.
+  - Single-operand/X forms (group 4, ADDX/SUBX): ss 00=B, 01=W, 10=L.
+  - Shifts (group E reg form): ss 00=B, 01=W, 10=L; memory form ss=11.
+Known approximations, to settle in the accuracy pass (design-spec S6):
+per-instruction internal cycle costs, and flag edge cases on ROX count 0.
+"""
+
+import functools
+
+BYTE, WORD, LONG = 1, 2, 4
+S_1OP = {0: BYTE, 1: WORD, 2: LONG}        # bits 7-6: 00=B 01=W 10=L
+# This map is shared by group 4, the immediate group, ADDX/SUBX,
+# ADDQ/SUBQ and the register-ALU groups 8/9/B/C/D. Bit 8 of those
+# opcodes is NOT part of the size: it selects the variant (ADDX vs
+# ADD, CMPA.W vs CMPA.L, EOR direction, MUL/DIV), so the size is
+# always bits 7-6 in the same B/W/L order. [C] verified against
+# the PM ROM memory-test stream (CMP.L (A5)+,D2 = 0xB49D) and the
+# JM disassembly in resources/.
+MASK = {BYTE: 0xFF, WORD: 0xFFFF, LONG: 0xFFFFFFFF}
+
+V_ADDRESS = 3
+V_ILLEGAL = 4
+V_ZERODIV = 5
+V_CHK = 6
+V_TRAPV = 7
+V_PRIV = 8
+V_TRACE = 9
+V_LINEA = 10
+V_LINEF = 11
+V_TRAP0 = 32
+AUTOVEC_BASE = 25   # autovector 24+level: level 1 -> 25
+
+
+class AddressError(Exception):
+    pass
+
+
+class M68KError(Exception):
+    pass
+
+
+def s8(v):
+    return v - 0x100 if v & 0x80 else v
+
+
+def s16(v):
+    return v - 0x10000 if v & 0x8000 else v
+
+
+def s32(v):
+    return v - 0x100000000 if v & 0x80000000 else v
+
+
+def bitrev16(v):
+    """Reverse the 16 bits of v. [C] The predecrement MOVEM register mask
+    is bit-reversed: movem.l d0-a6,-(sp) assembles to 48E7 FFFE and the
+    matching pop is 4CDF 7FFF."""
+    r = 0
+    for _ in range(16):
+        r = (r << 1) | (v & 1)
+        v >>= 1
+    return r
+
+
+class CPU:
+    """One 68008. bus must provide read8(addr)/write8(addr, val)."""
+
+    def __init__(self, bus, addr_bits=20):
+        self.bus = bus
+        self.addr_mask = (1 << addr_bits) - 1
+        self.d = [0] * 8
+        self.a = [0] * 8
+        self.x = self.c = self.v = self.z = self.n = 0
+        self.ipl_mask = 7
+        self.s = 1
+        self.t = 0
+        self.pc = 0
+        self.usp = 0
+        self.pending_ipl = 0
+        self.stopped = False
+        self.cycles = 0
+        self._dispatch = {}
+
+    # ---------------------------------------------------------------- SR
+
+    @property
+    def sr(self):
+        return (self.t << 15) | (self.s << 13) | (self.ipl_mask << 8) | \
+            (self.x << 4) | (self.n << 3) | (self.z << 2) | (self.v << 1) | self.c
+
+    @sr.setter
+    def sr(self, v):
+        self.t = (v >> 15) & 1
+        self.s = (v >> 13) & 1
+        self.ipl_mask = (v >> 8) & 7
+        self.x = (v >> 4) & 1
+        self.n = (v >> 3) & 1
+        self.z = (v >> 2) & 1
+        self.v = (v >> 1) & 1
+        self.c = v & 1
+
+    @property
+    def ccr(self):
+        return (self.x << 4) | (self.n << 3) | (self.z << 2) | (self.v << 1) | self.c
+
+    @ccr.setter
+    def ccr(self, v):
+        self.x = (v >> 4) & 1
+        self.n = (v >> 3) & 1
+        self.z = (v >> 2) & 1
+        self.v = (v >> 1) & 1
+        self.c = v & 1
+
+    # -------------------------------------------------------------- memory
+
+    def rd8(self, addr):
+        self.cycles += 1
+        return self.bus.read8(addr & self.addr_mask) & 0xFF
+
+    def wr8(self, addr, val):
+        self.cycles += 1
+        self.bus.write8(addr & self.addr_mask, val & 0xFF)
+
+    def rd16(self, addr):
+        if addr & 1:
+            raise AddressError('r%06x' % addr)
+        return (self.rd8(addr) << 8) | self.rd8(addr + 1)
+
+    def wr16(self, addr, val):
+        if addr & 1:
+            raise AddressError('w%06x' % addr)
+        self.wr8(addr, (val >> 8) & 0xFF)
+        self.wr8(addr + 1, val & 0xFF)
+
+    def rd32(self, addr):
+        if addr & 1:
+            raise AddressError('r%06x' % addr)
+        return (self.rd16(addr) << 16) | self.rd16(addr + 2)
+
+    def wr32(self, addr, val):
+        if addr & 1:
+            raise AddressError('w%06x' % addr)
+        self.wr16(addr, (val >> 16) & 0xFFFF)
+        self.wr16(addr + 2, val & 0xFFFF)
+
+    def _rd(self, size, addr):
+        return {BYTE: self.rd8, WORD: self.rd16, LONG: self.rd32}[size](addr)
+
+    def _wr(self, size, addr, val):
+        {BYTE: self.wr8, WORD: self.wr16, LONG: self.wr32}[size](addr, val)
+
+    def fetch16(self):
+        """Read the next instruction word and advance PC.
+
+        PC always advances by 2 even for the one-word opcodes: any
+        extension words were already consumed when the handler runs, so
+        self.pc at handler time points at the *next* instruction. This is
+        the convention behind every `push32(self.pc)` (BSR/JSR/TRAP) and
+        `self.pc + off` (branches) in the handlers below.
+        """
+        v = self.rd16(self.pc)
+        self.pc = (self.pc + 2) & 0xFFFFFFFF
+        return v
+
+    # --------------------------------------------------------------- stack
+
+    def push16(self, val):
+        self.a[7] = (self.a[7] - 2) & 0xFFFFFFFF
+        self.wr16(self.a[7], val)
+
+    def push32(self, val):
+        self.a[7] = (self.a[7] - 4) & 0xFFFFFFFF
+        self.wr32(self.a[7], val)
+
+    def pop16(self):
+        v = self.rd16(self.a[7])
+        self.a[7] = (self.a[7] + 2) & 0xFFFFFFFF
+        return v
+
+    def pop32(self):
+        v = self.rd32(self.a[7])
+        self.a[7] = (self.a[7] + 4) & 0xFFFFFFFF
+        return v
+
+    # ---------------------------------------------------------- exceptions
+
+    def exception(self, vector, pushed_pc=None, level=None):
+        """Enter an exception: push PC + old SR, switch to supervisor.
+
+        `pushed_pc` is the program-counter value stacked as the return
+        address. For instruction-related traps that is the word boundary of
+        the offending opcode (pc - 2 after the fetch); for interrupts it is
+        the pc of the *next* unexecuted instruction (plain self.pc).
+
+        `level`, when given (autovectored interrupts), is written into the
+        SR interrupt mask on entry, as the real 68000 does during interrupt
+        acknowledgement. This prevents the same interrupt from re-firing
+        while its handler runs (it would otherwise nest forever, since the
+        external pending flag is only cleared when the handler writes the
+        ZX8302 interrupt-acknowledge register).
+        """
+        old_sr = self.sr
+        if not self.s:
+            self.usp = self.a[7]
+        self.s = 1
+        self.t = 0
+        if level is not None:
+            self.ipl_mask = level
+        if pushed_pc is None:
+            pushed_pc = self.pc
+        self.push32(pushed_pc)
+        self.push16(old_sr)
+        self.pc = self.rd32(vector * 4)
+
+    def reset(self):
+        """Hard reset: fetch SSP from vector 0 and PC from vector 4.
+
+        The dispatch cache is cleared because nothing about the machine
+        state survives a reset (and it keeps the dict bounded if a test
+        harness resets repeatedly).
+        """
+        self.s = 1
+        self.t = 0
+        self.ipl_mask = 7                 # all interrupt levels masked off
+        self.stopped = False
+        self._dispatch.clear()
+        self.a[7] = self.rd32(0)
+        self.pc = self.rd32(4)
+
+    # -------------------------------------------------------- flag helpers
+
+    def _setnz(self, res, mask):
+        res &= mask
+        self.n = 1 if res & ((mask >> 1) + 1) else 0
+        self.z = 1 if res == 0 else 0
+
+    def _flags_logic(self, res, mask):
+        self._setnz(res, mask)
+        self.c = 0
+        self.v = 0
+
+    def _flags_add(self, src, dst, mask):
+        res = (src & mask) + (dst & mask)
+        self._setnz(res, mask)
+        self.c = 1 if res > mask else 0
+        sb = (mask >> 1) + 1
+        self.v = 1 if ((src & sb) == (dst & sb)) and ((res & sb) != (src & sb)) else 0
+        return res & mask
+
+    def _flags_sub(self, src, dst, mask):    # dst - src
+        res = (dst & mask) - (src & mask)
+        self._setnz(res, mask)
+        self.c = 1 if (dst & mask) < (src & mask) else 0
+        sb = (mask >> 1) + 1
+        self.v = 1 if ((src & sb) != (dst & sb)) and ((res & sb) != (dst & sb)) else 0
+        return res & mask
+
+    # ------------------------------------------------------------- EA model
+    # Resolved EA: ('d', reg) | ('a', reg) | ('m', addr) | ('i', value)
+    #
+    # The resolver runs at handler time and consumes any extension words
+    # (displacement, index, absolute) via fetch16, in PRM order. Addressing
+    # modes with side effects (post/pre increment) mutate An here, so an EA
+    # must be resolved exactly once per operand access. That is why e.g.
+    # _op_move resolves source before destination: on the real chip the
+    # effective address is also evaluated in that order.
+
+    def ea_resolve(self, size, mode, reg):
+        if mode == 0:
+            return ('d', reg)
+        if mode == 1:
+            return ('a', reg)
+        if mode == 2:
+            return ('m', self.a[reg])
+        if mode == 3:
+            addr = self.a[reg]
+            # A7 must stay word-aligned even on byte accesses (SP semantics);
+            # every other An steps by the operand size.
+            step = 2 if (reg == 7 and size == BYTE) else size
+            self.a[reg] = (self.a[reg] + step) & 0xFFFFFFFF
+            return ('m', addr)
+        if mode == 4:
+            step = 2 if (reg == 7 and size == BYTE) else size
+            self.a[reg] = (self.a[reg] - step) & 0xFFFFFFFF
+            return ('m', self.a[reg])
+        if mode == 5:
+            off = s16(self.fetch16())
+            return ('m', (self.a[reg] + off) & 0xFFFFFFFF)
+        if mode == 6:
+            # Brief extension word: bits 15-12 = [D/A][reg num] with
+            # bit 15 selecting DATA (0) vs ADDRESS (1) register [C] -
+            # bit 12 belongs to the register NUMBER, not the D/A flag.
+            # Bit 11 = index size: 0 = sign-extended word, 1 = long.
+            ext = self.fetch16()
+            idxreg = (ext >> 12) & 7
+            idx = self.a[idxreg] if (ext >> 15) & 1 else self.d[idxreg]
+            idx = s16(idx & 0xFFFF) if not ext & 0x800 else s32(idx)
+            return ('m', (self.a[reg] + s8(ext & 0xFF) + idx) & 0xFFFFFFFF)
+        # mode 7
+        if reg == 0:
+            return ('m', s16(self.fetch16()) & 0xFFFFFFFF)
+        if reg == 1:
+            hi = self.fetch16()
+            return ('m', (hi << 16) | self.fetch16())
+        if reg == 2:
+            # (d16,PC): the displacement is measured from the ADDRESS OF
+            # THE EXTENSION WORD, i.e. PC-of-ext, not PC-after-ext (PRM).
+            off = s16(self.fetch16())
+            return ('m', (self.pc - 2 + off) & 0xFFFFFFFF)
+        if reg == 3:
+            # (d8,PC,Xn): extension-word base; bit 15 of the ext word
+            # selects data (0) vs address (1) index register [C].
+            ext = self.fetch16()
+            idxreg = (ext >> 12) & 7
+            idx = self.a[idxreg] if (ext >> 15) & 1 else self.d[idxreg]
+            idx = s16(idx & 0xFFFF) if not ext & 0x800 else s32(idx)
+            return ('m', (self.pc - 2 + s8(ext & 0xFF) + idx) & 0xFFFFFFFF)
+        if reg == 4:
+            if size == LONG:
+                return ('i', (self.fetch16() << 16) | self.fetch16())
+            return ('i', self.fetch16() & MASK[size])
+        raise M68KError('EA 7/%d' % reg)
+
+    def read_ea(self, size, ea):
+        kind, val = ea
+        if kind == 'd':
+            return self.d[val] & MASK[size]
+        if kind == 'a':
+            return self.a[val] & MASK[size]
+        if kind == 'm':
+            return self._rd(size, val)
+        if kind == 'i':
+            return val & MASK[size]
+        raise M68KError('EA read')
+
+    def write_ea(self, size, ea, value):
+        kind, val = ea
+        value &= MASK[size]
+        if kind == 'd':
+            self.d[val] = (self.d[val] & ~MASK[size]) | value
+        elif kind == 'a':
+            self.a[val] = value & 0xFFFFFFFF
+        elif kind == 'm':
+            self._wr(size, val, value)
+        else:
+            raise M68KError('EA write')
+
+    # ------------------------------------------------------------ condition
+
+    def cond(self, cc):
+        """Evaluate a 4-bit condition code (cccc field of Bcc/Scc/DBcc).
+
+        0=T, 1=F, 2..7 = HI,LS,CC,CS,NE,EQ, 8..13 = VC,VS,PL,MI,GE,LT,
+        14/15 = GT,LE. Flags are read once up front; handlers may have
+        side effects, so nothing here re-reads state mid-evaluation.
+        """
+        c, v, z, n = self.c, self.v, self.z, self.n
+        if cc == 0:
+            return True
+        if cc == 1:
+            return False
+        if cc == 2:
+            return not c and not z
+        if cc == 3:
+            return c or z
+        if cc == 4:
+            return not c
+        if cc == 5:
+            return c
+        if cc == 6:
+            return not z
+        if cc == 7:
+            return z
+        if cc == 8:
+            return not v
+        if cc == 9:
+            return v
+        if cc == 10:
+            return not n
+        if cc == 11:
+            return n
+        if cc == 12:
+            return (n and v) or (not n and not v)
+        if cc == 13:
+            return (n and not v) or (not n and v)
+        if cc == 14:
+            return not z and (n == v)
+        return z or (n != v)
+
+    # ------------------------------------------------------------- stepping
+
+    def step(self):
+        # Interrupts have priority over everything, including STOP: a level
+        # higher than the SR mask is what wakes a stopped 68000. On entry,
+        # the mask is raised to the interrupt's level (68000 semantics), so
+        # the handler runs with equal-or-lower levels masked off.
+        if self.pending_ipl > self.ipl_mask:
+            self.stopped = False       # interrupt acknowledgement ends STOP
+            self.exception(24 + self.pending_ipl, level=self.pending_ipl)
+            return
+        if self.stopped:
+            self.cycles += 4
+            return
+        traced = self.t
+        pc0 = self.pc
+        op = self.fetch16()
+        fn = self._dispatch.get(op)
+        if fn is None:
+            fn = self._classify(op)
+            self._dispatch[op] = fn
+        try:
+            fn()
+        except AddressError:
+            # A word/longword access to an odd address is a group-0
+            # address-error exception on the 68008, not a Python
+            # crash. The stacked PC is the faulting instruction.
+            self.exception(V_ADDRESS, pushed_pc=pc0)
+        if traced:
+            self.exception(V_TRACE, pushed_pc=pc0)
+
+    def run(self, slots):
+        target = self.cycles + slots
+        while self.cycles < target:
+            self.step()
+
+    # -------------------------------------------------------- dispatch root
+
+    def _classify(self, op):
+        hi = op >> 12
+        if hi == 0x0:
+            return self._cls_group0(op)
+        if hi == 0x1:
+            return self._op_move(BYTE, op)
+        if hi == 0x2:
+            return self._op_move(LONG, op)
+        if hi == 0x3:
+            return self._op_move(WORD, op)
+        if hi == 0x4:
+            return self._cls_group4(op)
+        if hi == 0x5:
+            return self._cls_group5(op)
+        if hi == 0x6:
+            return functools.partial(self._op_bcc, op)
+        if hi == 0x7:
+            return functools.partial(self._op_moveq, op)
+        if hi == 0x8:
+            return self._cls_group8(op)
+        if hi == 0x9:
+            return self._cls_group9D(op, 'sub')
+        if hi == 0xA:
+            return functools.partial(self._op_lineA, op)
+        if hi == 0xB:
+            return self._cls_groupB(op)
+        if hi == 0xC:
+            return self._cls_groupC(op)
+        if hi == 0xD:
+            return self._cls_group9D(op, 'add')
+        if hi == 0xE:
+            return functools.partial(self._op_shift, op)
+        return functools.partial(self._op_lineF, op)
+
+    def _op_illegal(self, op):
+        self.exception(V_ILLEGAL, pushed_pc=self.pc - 2)
+
+    # ------------------------------------------------------------- group 0
+
+    def _cls_group0(self, op):
+        m, r = (op >> 3) & 7, op & 7
+        if op & 0x0100:                      # bit ops Dn / MOVEP (bit8=1)
+            if m == 1:                        # MOVEP territory
+                return functools.partial(self._op_movep, op)
+            ss = (op >> 6) & 3
+            kind = ['t', 'g', 'c', 's'][ss]
+            return functools.partial(self._op_bitdn, op, kind)
+        sub = (op >> 9) & 7                   # 0 ORI, 1 ANDI, 2 SUBI, 3 ADDI,
+        # 5 EORI, 6 CMPI                       # 4 is unused here
+        if m == 7 and r == 4:                 # immediate to CCR/SR
+            if op in (0x003C, 0x023C, 0x0A3C):
+                return functools.partial(self._op_imm_sr, op, None, 'ccr')
+            if op in (0x007C, 0x027C, 0x0A7C):
+                return functools.partial(self._op_imm_sr, op, None, 'sr')
+            return functools.partial(self._op_illegal, op)
+        if m == 1:
+            return functools.partial(self._op_illegal, op)
+        if sub == 4:                          # immediate bit ops 0x08xx
+            kind = ['t', 'g', 'c', 's'][(op >> 6) & 3]
+            return functools.partial(self._op_bitimm, op, kind)
+        if sub == 6:
+            return functools.partial(self._op_cmpi, op)
+        kind = {0: 'or', 1: 'and', 2: 'sub', 3: 'add', 5: 'eor'}[sub]
+        return functools.partial(self._op_imm_alu, op, kind)
+
+    def _op_imm_sr(self, op, _, target):
+        # Privilege check BEFORE the immediate fetch: the 68000 aborts
+        # the whole instruction, stacking the address of the OPCODE.
+        if target == 'sr' and not self.s:
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
+            return
+        imm = self.fetch16()
+        kind = {0: 'or', 1: 'and', 2: 'sub', 3: 'add', 5: 'eor'}[(op >> 9) & 7]
+        if target == 'sr':
+            cur = self.sr
+        else:
+            cur = self.ccr
+            imm &= 0x1F
+        if kind == 'or':
+            new = cur | imm
+        elif kind == 'and':
+            new = cur & imm
+        else:
+            new = cur ^ imm
+        if target == 'sr':
+            self.sr = new
+        else:
+            self.ccr = new
+
+    def _imm_word(self, size):
+        if size == LONG:
+            return (self.fetch16() << 16) | self.fetch16()
+        if size == BYTE:
+            return self.fetch16() & 0xFF
+        return self.fetch16()
+
+    def _op_imm_alu(self, op, kind):
+        size = S_1OP[(op >> 6) & 3]           # immediate group: 00=B,01=W,10=L
+        imm = self._imm_word(size)
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        dst = self.read_ea(size, ea)
+        mask = MASK[size]
+        if kind == 'sub':
+            res = self._flags_sub(imm, dst, mask)
+        elif kind == 'add':
+            res = self._flags_add(imm, dst, mask)
+        else:
+            res = {'or': imm | dst, 'and': imm & dst, 'eor': imm ^ dst}[kind]
+            self._flags_logic(res, mask)
+        self.write_ea(size, ea, res)
+
+    def _op_cmpi(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        imm = self._imm_word(size)
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        dst = self.read_ea(size, ea)
+        self._flags_sub(imm, dst, MASK[size])
+
+    def _op_bitdn(self, op, kind):
+        dn = (op >> 9) & 7
+        m = (op >> 3) & 7
+        size = LONG if m == 0 else BYTE
+        ea = self.ea_resolve(size, m, op & 7)
+        self._bitop(size, self.d[dn], ea, kind)
+
+    def _op_bitimm(self, op, kind):
+        num = (self.fetch16() >> 8) & 0xFF
+        m = (op >> 3) & 7
+        size = LONG if m == 0 else BYTE
+        ea = self.ea_resolve(size, m, op & 7)
+        self._bitop(size, num, ea, kind)
+
+    def _bitop(self, size, num, ea, kind):
+        val = self.read_ea(size, ea)
+        nbits = 8 if size == BYTE else 32
+        bv = 1 << (num % nbits)
+        self.z = 0 if (val & bv) else 1
+        if kind == 't':
+            return
+        if kind == 'c':
+            val &= ~bv
+        elif kind == 'g':
+            val ^= bv
+        else:
+            val |= bv
+        self.write_ea(size, ea, val & MASK[size])
+
+    def _op_movep(self, op):
+        to_reg = not op & 0x0080
+        size = LONG if op & 0x0040 else WORD
+        an = op & 7
+        dn = (op >> 9) & 7
+        addr = (self.a[an] + s16(self.fetch16())) & 0xFFFFFFFF
+        if to_reg:
+            v = 0
+            for i in range(size):
+                v = (v << 8) | self.rd8(addr + 2 * i)
+            self.d[dn] = v & 0xFFFFFFFF
+        else:
+            v = self.d[dn]
+            for i in range(size):
+                self.wr8(addr + 2 * i, (v >> (8 * (size - 1 - i))) & 0xFF)
+
+    # --------------------------------------------------------------- MOVE
+
+    def _op_move(self, size, op):
+        def h():
+            sm, sr_ = (op >> 3) & 7, op & 7
+            dm, dr_ = (op >> 6) & 7, (op >> 9) & 7
+            src = self.ea_resolve(size, sm, sr_)
+            val = self.read_ea(size, src)
+            if dm == 1:                       # MOVEA
+                if size == BYTE:
+                    self._op_illegal(op)
+                    return
+                if size == WORD:
+                    val = s16(val) & 0xFFFFFFFF
+                self.a[dr_] = val & 0xFFFFFFFF
+                return
+            if dm == 7 and dr_ in (2, 3, 4):
+                # Destination mode 7 subcases [C]: absolute .W (reg 0) and
+                # absolute .L (reg 1) are legal MOVE destinations; the
+                # PC-relative forms (reg 2, 3) and immediate (reg 4) are
+                # not. ROM evidence: Minerva ss_int2's interrupt exit is
+                # 13C7 0001 8021 = move.b d7,($18021).L, the ZX8302
+                # acknowledge write - treating abs.L as illegal sent every
+                # frame interrupt into the ROM's illegal-instruction
+                # redirect and nested until the stack overflowed.
+                self._op_illegal(op)
+                return
+            dst = self.ea_resolve(size, dm, dr_)
+            self.write_ea(size, dst, val)
+            self._flags_logic(val, MASK[size])
+        return h
+
+    # ------------------------------------------------------------ group 4
+
+    def _cls_group4(self, op):
+        m = (op >> 3) & 7
+        ss = (op >> 6) & 3
+        nib = (op >> 8) & 0xF
+        if (op & 0xFF00) == 0x4E00:
+            return self._cls_group4E(op)
+        if nib == 0x0:                        # NEGX / MOVE from SR
+            if ss == 3:
+                return functools.partial(self._op_move_sr_from, op, False)
+            return functools.partial(self._op_negx, op)
+        if nib & 1:                           # CHK / LEA: bits 9-8 carry
+            # the *destination register*, not a size, so every ODD
+            # nibble (0x4100, 0x4300, ... 0x4F00) belongs to this
+            # pair. CHK uses ss==2, LEA ss==3; anything else is
+            # illegal on the 68000.
+            if ss == 2:
+                return functools.partial(self._op_chk, op)
+            if ss == 3:
+                return functools.partial(self._op_lea, op)
+            return functools.partial(self._op_illegal, op)
+        if nib == 0x2:                         # CLR (0x42C0 = MOVE CCR, 68010)
+            return functools.partial(self._op_clr, op)
+        if nib == 0x4:                         # NEG / MOVE to CCR
+            if ss == 3:
+                return functools.partial(self._op_move_sr_to, op, True)
+            return functools.partial(self._op_neg, op)
+        if nib == 0x6:                         # NOT / MOVE to SR
+            if ss == 3:
+                return functools.partial(self._op_move_sr_to, op, False)
+            return functools.partial(self._op_not, op)
+        if nib == 0x8:                         # NBCD/SWAP/PEA/EXT/MOVEM-store
+            if ss == 0:
+                return functools.partial(self._op_nbcd, op)
+            if ss == 1:
+                if m == 0:
+                    return functools.partial(self._op_swap, op)
+                return functools.partial(self._op_pea, op)
+            if m == 0:
+                return functools.partial(self._op_ext, op, WORD if ss == 2 else LONG)
+            return functools.partial(self._op_movem, op, True)
+        if nib == 0xA:                         # TST / TAS (0x4AFC = ILLEGAL)
+            if op == 0x4AFC:
+                return functools.partial(self._op_illegal, op)
+            if ss == 3:
+                return functools.partial(self._op_tas, op)
+            return functools.partial(self._op_tst, op)
+        if nib == 0xC:                         # MOVEM load
+            if ss in (2, 3):
+                return functools.partial(self._op_movem, op, False)
+            return functools.partial(self._op_illegal, op)
+        return functools.partial(self._op_illegal, op)
+
+    def _cls_group4E(self, op):
+        if 0x4E50 <= op <= 0x4E57:
+            return functools.partial(self._op_link, op)
+        if 0x4E58 <= op <= 0x4E5F:
+            return functools.partial(self._op_unlk, op)
+        if 0x4E60 <= op <= 0x4E67:
+            return functools.partial(self._op_moveusp, op, True)
+        if 0x4E68 <= op <= 0x4E6F:
+            return functools.partial(self._op_moveusp, op, False)
+        if op == 0x4E70:
+            return functools.partial(self._op_reset, op)
+        if op == 0x4E71:
+            return functools.partial(self._op_nop, op)
+        if 0x4E40 <= op <= 0x4E4F:            # TRAP #0..15
+            return functools.partial(self._op_trap, op)
+        if op == 0x4E72:
+            return functools.partial(self._op_stop, op)
+        if op == 0x4E73:
+            return functools.partial(self._op_rte, op)
+        if op == 0x4E75:
+            return functools.partial(self._op_rts, op)
+        if op == 0x4E76:
+            return functools.partial(self._op_trapv, op)
+        if op == 0x4E77:
+            return functools.partial(self._op_rtr, op)
+        if (op & 0xFFC0) == 0x4E80 and ((op >> 3) & 7) != 1:
+            return functools.partial(self._op_jsr, op)
+        if (op & 0xFFC0) == 0x4EC0 and ((op >> 3) & 7) != 1:
+            return functools.partial(self._op_jmp, op)
+        return functools.partial(self._op_illegal, op)
+
+    def _op_negx(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        mask = MASK[size]
+        res = (-val - self.x) & mask
+        self.c = 0 if (val == 0 and self.x == 0) else 1
+        self.x = self.c
+        self.v = 1 if (val & (mask >> 1) + 1) and (res & (mask >> 1) + 1) else 0
+        self.n = 1 if res & ((mask >> 1) + 1) else 0
+        self.z = 0 if res else self.z
+        self.write_ea(size, ea, res)
+
+    def _op_clr(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        self.write_ea(size, ea, 0)
+        self._flags_logic(0, MASK[size])
+
+    def _op_neg(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        self._flags_sub(val, 0, MASK[size])
+        self.x = self.c
+        self.write_ea(size, ea, (-val) & MASK[size])
+
+    def _op_not(self, op):
+        # NOT <ea>: logical complement. C and V are always cleared;
+        # X is NOT affected (unlike NEG).
+        size = S_1OP[(op >> 6) & 3]
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        res = (~val) & MASK[size]
+        self._flags_logic(res, MASK[size])
+        self.write_ea(size, ea, res)
+
+    def _op_swap(self, op):
+        r = op & 7
+        self.d[r] = ((self.d[r] & 0xFFFF) << 16) | ((self.d[r] >> 16) & 0xFFFF)
+        self._flags_logic(self.d[r], 0xFFFFFFFF)
+
+    def _op_pea(self, op):
+        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        self.push32(ea[1] & 0xFFFFFFFF)
+
+    def _op_nbcd(self, op):
+        ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)
+        val = self.read_ea(BYTE, ea)
+        lo = ((val >> 4) & 0x0F) * 10 + (val & 0x0F)
+        res = (0 - lo - self.x) % 100
+        res = ((res // 10) << 4) | (res % 10)
+        self.z = 0 if res else self.z
+        self.c = 0 if (lo == 0 and self.x == 0) else 1
+        self.x = self.c
+        self.write_ea(BYTE, ea, res)
+
+    def _op_ext(self, op, size):
+        r = op & 7
+        if size == WORD:
+            v = self.d[r] & 0xFF
+            self.d[r] = (self.d[r] & 0xFFFF0000) | (0xFF00 if v & 0x80 else 0) | v
+            self._flags_logic(self.d[r] & 0xFFFF, 0xFFFF)
+        else:
+            v = self.d[r] & 0xFFFF
+            self.d[r] = (0xFFFF0000 if v & 0x8000 else 0) | v
+            self._flags_logic(self.d[r], 0xFFFFFFFF)
+
+    def _op_movem(self, op, store):
+        """MOVEM register<->memory block move.
+
+        The 16-bit register mask is a bitmap: bit i = D_i for i<8, A_(i-8)
+        otherwise. A7 is never transferred by MOVEM (mask bit 15 is
+        ignored); our loops simply never see it set for A7 in practice.
+        Order rules that trip real implementations, both implemented here:
+          - control-mode predecrement -(An) STORE walks registers A6..D0
+            (descending), decrementing An once per register, so the first
+            register listed lands at the lowest address;
+          - -(An) LOAD walks D0..A6 (ascending), decrementing An before
+            each fetch;
+          - all other modes walk D0..A6 ascending from the base address.
+        """
+        size = LONG if op & 0x0040 else WORD
+        mask = self.fetch16()
+        m, reg = (op >> 3) & 7, op & 7
+        if store:
+            if m == 3:
+                self._op_illegal(op)
+                return
+            if m == 4:                        # -(An): reversed mask, desc order
+                # [C] The -(An) register mask is BIT-REVERSED (bit 15 = D0
+                # ... bit 0 = A7) and registers transfer in DESCENDING order
+                # (A7..D0), decrementing An before each transfer. ROM
+                # evidence: Minerva mt_trap entry is 48E7 0106 =
+                # movem.l d7/a5-a6,-(sp) (0106 is the bit-reversal of 6080)
+                # and its exit pops 4CDF 6080 = movem.l (sp)+,d7/a5-a6.
+                # Decoding 0106 with the normal layout pushed D1/D2/A0,
+                # so the exit loaded A5 with a stale D2 (RAM-test pattern
+                # 0x4C024C02) and the boot died in ss_init's A5 arithmetic.
+                rm = bitrev16(mask)
+                addr = self.a[reg]
+                for i in range(15, -1, -1):
+                    if rm & (1 << i):
+                        v = self.a[i - 8] if i >= 8 else self.d[i]
+                        addr = (addr - size) & 0xFFFFFFFF
+                        if size == WORD:
+                            self.wr16(addr, v & 0xFFFF)
+                        else:
+                            self.wr32(addr, v)
+                self.a[reg] = addr
+                return
+            ea = self.ea_resolve(size, m, reg)
+            if ea[0] != 'm':
+                self._op_illegal(op)
+                return
+            addr = ea[1]
+            for i in range(16):
+                if mask & (1 << i):
+                    v = self.a[i - 8] if i >= 8 else self.d[i]
+                    if size == WORD:
+                        self.wr16(addr, v & 0xFFFF)
+                        addr += 2
+                    else:
+                        self.wr32(addr, v)
+                        addr += 4
+            if m == 3:
+                # [C] postincrement MOVEM advances An by the TOTAL
+                # transferred (count*size), not one operand. PM.ROM
+                # EXITTRAP ($392, MOVEM.L (A7)+,D7/A5-6) leaves A7
+                # 8 bytes short otherwise and the following RTE jumps
+                # to garbage.
+                self.a[reg] = addr & 0xFFFFFFFF
+        else:
+            if m == 4:                        # -(An): reversed mask, desc order
+                rm = bitrev16(mask)
+                addr = self.a[reg]
+                for i in range(15, -1, -1):
+                    if rm & (1 << i):
+                        addr = (addr - size) & 0xFFFFFFFF
+                        if size == WORD:
+                            v = s16(self.rd16(addr))
+                        else:
+                            v = self.rd32(addr)
+                        if i >= 8:
+                            self.a[i - 8] = v & 0xFFFFFFFF
+                        else:
+                            self.d[i] = v & 0xFFFFFFFF
+                self.a[reg] = addr
+            else:
+                ea = self.ea_resolve(size, m, reg)
+                if ea[0] != 'm':
+                    self._op_illegal(op)
+                    return
+                addr = ea[1]
+                for i in range(16):
+                    if mask & (1 << i):
+                        if size == WORD:
+                            v = s16(self.rd16(addr))
+                            addr += 2
+                        else:
+                            v = self.rd32(addr)
+                            addr += 4
+                        if i >= 8:
+                            self.a[i - 8] = v & 0xFFFFFFFF
+                        else:
+                            self.d[i] = v & 0xFFFFFFFF
+                if m == 3:
+                    # [C] postincrement advances An by the full block
+                    self.a[reg] = addr & 0xFFFFFFFF
+
+    def _op_move_sr_from(self, op, ccr):
+        if not ccr and not self.s:
+            # stack the faulting OPCODE address; no side effects.
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
+            return
+        if (op & 0x38) == 0x08:               # An destination illegal
+            self._op_illegal(op)
+            return
+        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+        if ea[0] == 'a':
+            self._op_illegal(op)
+            return
+        self.write_ea(WORD, ea, self.ccr if ccr else self.sr)
+
+    def _op_move_sr_to(self, op, ccr):
+        if not ccr and not self.s:
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
+            return
+        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+        val = self.read_ea(WORD, ea)
+        if ccr:
+            self.ccr = val
+        else:
+            self.sr = val
+
+    def _op_chk(self, op):
+        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+        val = self.read_ea(WORD, ea)
+        reg = (op >> 9) & 7
+        self.n = 1 if val & 0x8000 else 0
+        if s16(val) < 0 or s16(val) > s16(self.d[reg] & 0xFFFF):
+            self.exception(V_CHK, pushed_pc=self.pc - 2)
+
+    def _op_lea(self, op):
+        if (op >> 3) & 7 in (0, 1):
+            self._op_illegal(op)
+            return
+        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        self.a[(op >> 9) & 7] = ea[1] & 0xFFFFFFFF
+
+    def _op_tst(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        self._flags_logic(self.read_ea(size, ea), MASK[size])
+
+    def _op_tas(self, op):
+        ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)
+        val = self.read_ea(BYTE, ea)
+        self._flags_logic(val, 0xFF)
+        self.write_ea(BYTE, ea, val | 0x80)
+
+    def _op_link(self, op):
+        # LINK An,#<displacement>: push An, An = SP, SP -= displacement.
+        # The displacement is a sign-extended 16-bit word in the extension;
+        # it is a multiple of 2 (the stack stays word-aligned).
+        r = op & 7
+        disp = s16(self.fetch16())
+        self.push32(self.a[r])
+        self.a[r] = self.a[7]
+        # SP advances by the SIGNED displacement: negative values allocate
+        # the frame, positive values are legal but rare.
+        self.a[7] = (self.a[7] + disp) & 0xFFFFFFFF
+
+    def _op_unlk(self, op):
+        r = op & 7
+        self.a[7] = self.a[r]
+        self.a[r] = self.pop32()
+
+    def _op_moveusp(self, op, to_usp):
+        if not self.s:
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
+            return
+        r = op & 7
+        if to_usp:
+            self.usp = self.a[r]
+        else:
+            self.a[r] = self.usp
+
+    def _op_reset(self, op):
+        if not self.s:
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
+            return
+        if hasattr(self.bus, 'reset_devices'):
+            self.bus.reset_devices()
+
+    def _op_nop(self, op):
+        pass
+
+    def _op_trap(self, op):
+        self.exception(V_TRAP0 + (op & 0xF))
+
+    def _op_stop(self, op):
+        if not self.s:
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
+            return
+        self.sr = self.fetch16()
+        self.stopped = True
+
+    def _op_rte(self, op):
+        if not self.s:
+            self.exception(V_PRIV, pushed_pc=self.pc - 2)
+            return
+        sr = self.pop16()
+        pc = self.pop32()
+        self.sr = sr
+        self.pc = pc
+
+    def _op_rts(self, op):
+        self.pc = self.pop32()
+
+    def _op_rtr(self, op):
+        self.ccr = self.pop16()
+        self.pc = self.pop32()
+
+    def _op_trapv(self, op):
+        if self.v:
+            self.exception(V_TRAPV, pushed_pc=self.pc - 2)
+
+    def _op_jsr(self, op):
+        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        self.push32(self.pc)
+        self.pc = ea[1] & 0xFFFFFFFF
+
+    def _op_jmp(self, op):
+        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        self.pc = ea[1] & 0xFFFFFFFF
+
+    # ------------------------------------------------------------ group 5
+
+    def _cls_group5(self, op):
+        if (op & 0x00C0) == 0x00C0:           # ss=11: Scc / DBcc
+            if (op >> 3) & 7 == 1:
+                return functools.partial(self._op_dbcc, op)
+            return functools.partial(self._op_scc, op)
+        if op & 0x0100:                       # SUBQ
+            return functools.partial(self._op_q, op, False)
+        return functools.partial(self._op_q, op, True)   # ADDQ
+
+    def _op_q(self, op, add):
+        data = ((op >> 9) & 7) or 8
+        size = S_1OP[(op >> 6) & 3]
+        m, reg = (op >> 3) & 7, op & 7
+        if m == 1:                            # to An: no flags, whole reg
+            if add:
+                self.a[reg] = (self.a[reg] + data) & 0xFFFFFFFF
+            else:
+                self.a[reg] = (self.a[reg] - data) & 0xFFFFFFFF
+            return
+        ea = self.ea_resolve(size, m, reg)
+        val = self.read_ea(size, ea)
+        mask = MASK[size]
+        if add:
+            res = self._flags_add(data, val, mask)
+        else:
+            res = self._flags_sub(data, val, mask)
+        self.x = self.c
+        self.write_ea(size, ea, res)
+
+    def _op_scc(self, op):
+        cc = (op >> 8) & 0xF
+        ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)
+        self.write_ea(BYTE, ea, 0xFF if self.cond(cc) else 0)
+
+    def _op_dbcc(self, op):
+        # [C] DBcc's 16-bit displacement is measured from the ADDRESS
+        # OF THE EXTENSION WORD (not from the following instruction,
+        # as Bcc is): "DBF Dn,self" therefore encodes as FFFE. Verified
+        # against Minerva's TIMER-style delay loops (51CF FFFE at $42C,
+        # self-loop) and the JM listing's "041A TIMER3 DBF D0,TIMER3".
+        cc = (op >> 8) & 0xF
+        r = op & 7
+        off = s16(self.fetch16())
+        if not self.cond(cc):
+            v = (self.d[r] - 1) & 0xFFFF
+            self.d[r] = (self.d[r] & 0xFFFF0000) | v
+            if v != 0xFFFF:
+                self.pc = (self.pc - 2 + off) & 0xFFFFFFFF
+
+    # ------------------------------------------------------ group 6 (Bcc)
+
+    def _op_bcc(self, op):
+        """Bcc/BSR with the two 68000 displacement forms.
+
+        [C] The displacement base is the word immediately FOLLOWING the
+        opcode word — for the 8-bit form that is simply PC-after-opcode;
+        for the 16-bit form it is the ADDRESS OF THE EXTENSION WORD
+        (i.e. PC-after-opcode again), NOT the word after it. Verified
+        against PM's BRA.W at $50 (ext 00E8 -> $13A = CHKRAMEX, whose
+        TST.L bytes match the JM listing) and BEQ.W at $140 (ext FF12 ->
+        $54, a SUBI/BNE/ADDQ/RTE exception tail); executing either with
+        a +2 base lands mid-instruction. DBcc uses the same base.
+
+        Branch targets are NOT pc-relative to the instruction end: the
+        8-bit and 16-bit forms share the base rule above.
+        """
+        cc = (op >> 8) & 0xF
+        off = op & 0xFF
+        base = self.pc                        # word after the opcode
+        if off == 0:
+            off = s16(self.fetch16())
+        else:
+            off = s8(off)
+        if cc == 1:                           # BSR
+            self.push32(self.pc)              # return addr = instruction end
+            self.pc = (base + off) & 0xFFFFFFFF
+            return
+        if self.cond(cc):
+            self.pc = (base + off) & 0xFFFFFFFF
+
+    # ---------------------------------------------------------- group 7
+
+    def _op_moveq(self, op):
+        if op & 0x0100:
+            self._op_illegal(op)
+            return
+        v = s8(op & 0xFF) & 0xFFFFFFFF
+        self.d[(op >> 9) & 7] = v
+        self._flags_logic(v, 0xFFFFFFFF)
+
+    # ------------------------------------------------------------ group 8
+
+    def _cls_group8(self, op):
+        ss = (op >> 6) & 3
+        m = (op >> 3) & 7
+        dirbit = (op >> 8) & 1
+        if ss == 3:                           # DIVU / DIVS
+            return functools.partial(self._op_div, op, bool(dirbit))
+        if dirbit and ss == 0 and m in (0, 4):   # SBCD
+            return functools.partial(self._op_bcd, op, False)
+        if dirbit:
+            return functools.partial(self._op_dir, op, 'or')
+        return functools.partial(self._op_ea_dn, op, 'or')
+
+    # --------------------------------------------------------- groups 9/D
+
+    def _cls_group9D(self, op, kind):
+        ss = (op >> 6) & 3
+        m = (op >> 3) & 7
+        dirbit = (op >> 8) & 1
+        if ss == 3:                           # ADDA/SUBA (bit8: W/L)
+            return functools.partial(self._op_adda, op, kind)
+        if dirbit and m in (0, 1):            # ADDX / SUBX (memory form
+            # is mode 001 - An direct is illegal for ADD Dn,<ea> and the
+            # 68000 repurposes it for ADDX/SUBX -(Ay),-(Ax). Mode 100 is
+            # the legal ADD.L Dn,-(An). ROM evidence: Minerva 1.98a1 ROM1
+            # $42C2 = DFA1 = ADD.L D7,-(A1) (SuperBASIC bv bunch-chain
+            # walk) decoded as ADDX decremented A7 4 bytes per loop
+            # iteration; the leaked supervisor stack made the block's
+            # final RTE pop PC $43F00000 and the boot died in an illegal-
+            # instruction loop. [C]
+            return functools.partial(self._op_addx, op, kind == 'add')
+        if dirbit:
+            return functools.partial(self._op_dir, op, kind)
+        return functools.partial(self._op_ea_dn, op, kind)
+
+    def _op_ea_dn(self, op, kind):
+        size = S_1OP[(op >> 6) & 3]
+        dn = (op >> 9) & 7
+        # Mode 1 (An) is a legal *source* for the data ALU groups:
+        # SUB.L A6,D0 = 0x908E reads the full register. Only An as a
+        # destination is illegal, handled in _op_dir.
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        reg = self.d[dn] & MASK[size]
+        mask = MASK[size]
+        if kind == 'cmp':
+            self._flags_sub(val, reg, mask)
+            return
+        if kind == 'add':
+            res = self._flags_add(val, reg, mask)
+            self.x = self.c
+        elif kind == 'sub':
+            res = self._flags_sub(val, reg, mask)
+            self.x = self.c
+        else:
+            res = {'or': val | reg, 'and': val & reg}[kind]
+            self._flags_logic(res, mask)
+        self.d[dn] = (self.d[dn] & ~mask) | res
+
+    def _op_dir(self, op, kind):
+        size = S_1OP[(op >> 6) & 3]
+        dn = (op >> 9) & 7
+        m, reg = (op >> 3) & 7, op & 7
+        if m == 1:
+            self._op_illegal(op)
+            return
+        val = self.d[dn] & MASK[size]
+        ea = self.ea_resolve(size, m, reg)
+        dst = self.read_ea(size, ea)
+        mask = MASK[size]
+        if kind == 'add':
+            res = self._flags_add(val, dst, mask)
+            self.x = self.c
+        elif kind == 'sub':
+            res = self._flags_sub(val, dst, mask)
+            self.x = self.c
+        else:
+            res = {'or': val | dst, 'and': val & dst, 'eor': val ^ dst}[kind]
+            self._flags_logic(res, mask)
+        self.write_ea(size, ea, res)
+
+    def _op_adda(self, op, kind):
+        size = LONG if op & 0x0100 else WORD
+        an = (op >> 9) & 7
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        if size == WORD:
+            val = s16(val) & 0xFFFFFFFF
+        if kind == 'add':
+            self.a[an] = (self.a[an] + val) & 0xFFFFFFFF
+        else:
+            self.a[an] = (self.a[an] - val) & 0xFFFFFFFF
+
+    def _op_addx(self, op, add):
+        """ADDX/SUBX with the two modes: register-register or memory-memory.
+
+        In memory mode both An are PREdecremented (unlike normal -(An)
+        addressing, which the EA resolver would handle) before each byte,
+        so the operands stream backwards - the standard multi-precision
+        idiom. Z is only CLEARED by a non-zero result (never set), so a
+        multi-word compare chain can test Z once at the end.
+        """
+        size = S_1OP[(op >> 6) & 3]
+        rx, ry = (op >> 9) & 7, op & 7
+        mode = (op >> 3) & 7
+        mask = MASK[size]
+        if mode == 0:
+            dx = self.d[rx] & mask
+            dy = self.d[ry] & mask
+        else:
+            self.a[rx] = (self.a[rx] - size) & 0xFFFFFFFF
+            self.a[ry] = (self.a[ry] - size) & 0xFFFFFFFF
+            dx = self._rd(size, self.a[rx])
+            dy = self._rd(size, self.a[ry])
+        sb = (mask >> 1) + 1
+        if add:
+            raw = dx + dy + self.x
+            self.c = 1 if raw > mask else 0
+            self.v = 1 if (dx & sb) == (dy & sb) and ((raw & sb) != (dx & sb)) else 0
+        else:
+            raw = dx - dy - self.x
+            self.c = 1 if (dx & mask) < ((dy & mask) + self.x) else 0
+            self.v = 1 if (dx & sb) != (dy & sb) and ((raw & sb) != (dx & sb)) else 0
+        res = raw & mask
+        self.x = self.c
+        self.n = 1 if res & sb else 0
+        self.z = 0 if res else self.z
+        if mode == 0:
+            self.d[rx] = (self.d[rx] & ~mask) | res
+        else:
+            self._wr(size, self.a[rx], res)
+
+    def _op_bcd(self, op, add):
+        rx, ry = (op >> 9) & 7, op & 7
+        mode = (op >> 3) & 7
+        if mode == 0:
+            dx = self.d[rx] & 0xFF
+            dy = self.d[ry] & 0xFF
+        else:
+            self.a[rx] = (self.a[rx] - 1) & 0xFFFFFFFF
+            self.a[ry] = (self.a[ry] - 1) & 0xFFFFFFFF
+            dx = self.rd8(self.a[rx])
+            dy = self.rd8(self.a[ry])
+        if add:
+            lo = (dx & 0x0F) + (dy & 0x0F) + self.x
+            hi = (dx >> 4) + (dy >> 4)
+            if lo > 9:
+                lo -= 10
+                hi += 1
+            if hi > 9:
+                hi -= 10
+                self.c = self.x = 1
+            else:
+                self.c = self.x = 0
+        else:
+            lo = (dx & 0x0F) - (dy & 0x0F) - self.x
+            hi = (dx >> 4) - (dy >> 4)
+            if lo < 0:
+                lo += 10
+                hi -= 1
+            if hi < 0:
+                hi += 10
+                self.c = self.x = 1
+            else:
+                self.c = self.x = 0
+        res = ((hi & 0x0F) << 4) | (lo & 0x0F)
+        self.z = 0 if res else self.z
+        self.n = 1 if res & 0x80 else 0
+        self.v = 0
+        if mode == 0:
+            self.d[rx] = (self.d[rx] & 0xFFFFFF00) | res
+        else:
+            self.wr8(self.a[rx], res)
+
+    def _op_cmpm(self, op):
+        size = S_1OP[(op >> 6) & 3]
+        rx, ry = (op >> 9) & 7, op & 7
+        ax, ay = self.a[rx], self.a[ry]
+        self.a[rx] = (ax + size) & 0xFFFFFFFF
+        self.a[ry] = (ay + size) & 0xFFFFFFFF
+        vx = self._rd(size, ax)
+        vy = self._rd(size, ay)
+        self._flags_sub(vx, vy, MASK[size])
+
+    def _op_div(self, op, signed):
+        """DIVU/DIVS.W <ea>,Dn: 32-bit dividend, 16-bit divisor.
+
+        Result: quotient in the low word, remainder in the high word
+        (remainder carries the dividend's sign for DIVS). Overflow (V=1,
+        operands unchanged) when the quotient does not fit 16 bits.
+        Division by zero raises the trap immediately, per the PRM.
+        """
+        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+        src = self.read_ea(WORD, ea)
+        dn = (op >> 9) & 7
+        if src == 0:
+            self.exception(V_ZERODIV, pushed_pc=self.pc - 2)
+            return
+        dst = self.d[dn]
+        if signed:
+            num, den = s32(dst), s16(src)
+            q = abs(num) // abs(den)
+            if (num < 0) != (den < 0):
+                q = -q
+            r = num - q * den
+            if q > 0x7FFF or q < -0x8000:
+                self.v = 1
+                return
+            self.d[dn] = ((r & 0xFFFF) << 16) | (q & 0xFFFF)
+            self.z = 1 if q == 0 else 0
+            self.n = 1 if q & 0x8000 else 0
+        else:
+            q, r = divmod(dst & 0xFFFFFFFF, src)
+            if q > 0xFFFF:
+                self.v = 1
+                return
+            self.d[dn] = ((r & 0xFFFF) << 16) | (q & 0xFFFF)
+            self.z = 1 if q == 0 else 0
+            self.n = 1 if q & 0x8000 else 0
+        self.c = self.v = 0
+
+    # ------------------------------------------------------------ group B
+
+    def _cls_groupB(self, op):
+        ss = (op >> 6) & 3
+        m = (op >> 3) & 7
+        dirbit = (op >> 8) & 1
+        if ss == 3:                            # CMPA
+            return functools.partial(self._op_cmpa, op)
+        if not dirbit:                         # CMP <ea>,Dn
+            return functools.partial(self._op_ea_dn, op, 'cmp')
+        if m == 1:                             # CMPM
+            return functools.partial(self._op_cmpm, op)
+        return functools.partial(self._op_dir, op, 'eor')   # EOR Dn,<ea>
+
+    def _op_cmpa(self, op):
+        size = LONG if op & 0x0100 else WORD
+        an = (op >> 9) & 7
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        if size == WORD:
+            val = s16(val) & 0xFFFFFFFF
+        self._flags_sub(val, self.a[an] & 0xFFFFFFFF, 0xFFFFFFFF)
+
+    # ------------------------------------------------------------ group C
+
+    def _cls_groupC(self, op):
+        ss = (op >> 6) & 3
+        m = (op >> 3) & 7
+        dirbit = (op >> 8) & 1
+        if ss == 3 and not dirbit:             # MULU
+            return functools.partial(self._op_mul, op, False)
+        if ss == 3 and dirbit:                 # MULS
+            return functools.partial(self._op_mul, op, True)
+        if dirbit and ss == 0 and m in (0, 4):  # ABCD
+            return functools.partial(self._op_bcd, op, True)
+        if (op & 0xF1F8) == 0xC140:
+            return functools.partial(self._op_exg, op, 'dd')
+        if (op & 0xF1F8) == 0xC148:
+            return functools.partial(self._op_exg, op, 'aa')
+        if (op & 0xF1F8) == 0xC188:
+            return functools.partial(self._op_exg, op, 'da')
+        if dirbit:
+            return functools.partial(self._op_dir, op, 'and')
+        return functools.partial(self._op_ea_dn, op, 'and')
+
+    def _op_mul(self, op, signed):
+        ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+        src = self.read_ea(WORD, ea)
+        dn = (op >> 9) & 7
+        dst = self.d[dn] & 0xFFFF
+        res = (s16(src) * s16(dst)) if signed else (src * dst)
+        self.d[dn] = res & 0xFFFFFFFF
+        self.z = 1 if res == 0 else 0
+        self.n = 1 if res & 0x80000000 else 0
+        self.c = self.v = 0
+
+    def _op_exg(self, op, which):
+        rx, ry = (op >> 9) & 7, op & 7
+        if which == 'dd':
+            self.d[rx], self.d[ry] = self.d[ry], self.d[rx]
+        elif which == 'aa':
+            self.a[rx], self.a[ry] = self.a[ry], self.a[rx]
+        else:
+            self.d[rx], self.a[ry] = self.a[ry], self.d[rx]
+
+    # ---------------------------------------------------------- group E
+
+    _MEMSHIFT = {0: 'ASR', 1: 'ASL', 2: 'LSR', 3: 'LSL',
+                 4: 'ROXR', 5: 'ROXL', 6: 'ROR', 7: 'ROL'}
+
+    def _op_shift(self, op):
+        if (op >> 6) & 3 == 3:                 # memory form (word, count 1)
+            name = self._MEMSHIFT[(op >> 8) & 7]
+            ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
+            val = self.read_ea(WORD, ea)
+            self.write_ea(WORD, ea, self._shift_do(name, val, 1, WORD))
+            return
+        size = S_1OP[(op >> 6) & 3]
+        left = op & 0x0100
+        rotx = op & 0x0010
+        logical = op & 0x0008
+        if left:
+            name = 'LSL' if logical else 'ASL'
+            if rotx:
+                name = 'ROL' if logical else 'ROXL'
+        else:
+            name = 'LSR' if logical else 'ASR'
+            if rotx:
+                name = 'ROR' if logical else 'ROXR'
+        if op & 0x0020:                        # count in register
+            count = self.d[(op >> 9) & 7] & 0x3F
+        else:
+            count = ((op >> 9) & 7) or 8
+        r = op & 7
+        val = self.d[r] & MASK[size]
+        self.d[r] = (self.d[r] & ~MASK[size]) | self._shift_do(name, val, count, size)
+
+    def _shift_do(self, name, val, count, size):
+        """Apply one shift/rotate and set flags. `count` is pre-masked.
+
+        Flag notes that differ per family: C/X take the last bit shifted
+        out; for rotates, C copies the wrapped bit and X only follows C
+        in the ROX family (ROL/ROR leave X alone - approximated here as
+        X:=C, a documented [S] simplification pending S6 timing/flag
+        work). ASx/LSx clear V always.
+        """
+        mask = MASK[size]
+        width = mask.bit_length() - 1         # 7 / 15 / 31
+        w = width + 1                         # 8 / 16 / 32
+        if count == 0:
+            self._flags_logic(val, mask)
+            return val
+        sb = 1 << width
+        if name == 'ASL':
+            res = val << count
+            # C = the LAST bit shifted out: bit (w - count) of the value
+            # (0 if the count exceeds the operand width). ROM evidence
+            # (core bug 14): Minerva ss_int2 does LSL.B #4,D7 (E90F) on the
+            # $18021 pending byte and branches BCS->exint / BMI->frint; a
+            # result-bit carry sent the frame interrupt to the EXTERNAL
+            # handler and no keyboard poll ever ran.
+            self.c = (val >> (w - count)) & 1 if count <= w else 0
+            self.x = self.c
+            res &= mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'ASR':
+            sv = s8(val) if size == BYTE else (s16(val) if size == WORD else s32(val))
+            self.c = (sv >> (count - 1)) & 1
+            self.x = self.c
+            res = (sv >> count) & mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'LSL':
+            res = val << count
+            # C = the last bit shifted out (see the ASL note above)
+            self.c = (val >> (w - count)) & 1 if count <= w else 0
+            self.x = self.c
+            res &= mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'LSR':
+            self.c = (val >> (count - 1)) & 1
+            self.x = self.c
+            res = (val >> count) & mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'ROXL':
+            v = (val & mask) | (self.x << w)
+            sh = count % (w + 1)
+            if sh:
+                v = ((v << sh) | (v >> (w + 1 - sh))) & ((1 << (w + 1)) - 1)
+            self.x = self.c = (v >> w) & 1
+            res = v & mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'ROXR':
+            v = (val & mask) | (self.x << w)
+            sh = count % (w + 1)
+            if sh:
+                v = ((v >> sh) | (v << (w + 1 - sh))) & ((1 << (w + 1)) - 1)
+            self.x = self.c = v & 1
+            res = (v >> 1) & mask
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        if name == 'ROL':
+            # C = the LAST bit rotated out of the MSB: for k single left
+            # rotations the bits out are b7,b6,..., so C = original bit
+            # (w-k)%w (0 when k%w==0). X is NOT affected by ROL/ROR [C:
+            # 68000 PRG]; faking X:=C broke Minerva's I2C "verlp" bus
+            # init in m/ii/drive.asm, which rotates $ff through X nine
+            # times and exits only when the initial X=0 comes back round
+            # (core bug 15).
+            sh = count % w
+            res = (((val << sh) | (val >> (w - sh))) & mask) if sh else val
+            self.c = (val >> ((w - sh) % w)) & 1
+            self.v = 0
+            self._setnz(res, mask)
+            return res
+        # ROR: bits out are b0,b1,... so C = original bit (count-1)%w.
+        # X untouched (see the ROL note).
+        sh = count % w
+        res = (((val >> sh) | (val << (w - sh))) & mask) if sh else val
+        self.c = (val >> ((sh + w - 1) % w)) & 1
+        self.v = 0
+        self._setnz(res, mask)
+        return res
+
+    # --------------------------------------------------- line-A/F, traps
+
+    def _op_lineA(self, op):
+        self.exception(V_LINEA, pushed_pc=self.pc - 2)
+
+    def _op_lineF(self, op):
+        self.exception(V_LINEF, pushed_pc=self.pc - 2)
+
+    def trap(self, n):
+        self.exception(V_TRAP0 + (n & 0xF))

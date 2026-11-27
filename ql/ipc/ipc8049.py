@@ -1,1 +1,262 @@
-{"path":"/home/user/ql_repo/ql/ipc/ipc8049.py","content":"\"\"\"IPC 8049: keyboard, sound and serial-link functional model. [C]\n\nGround truth (all three agree): Minerva m/inc/ipcmd + m/ip/int.asm,\nMAME zx8302.cpp, sQLux ipc.c/qlkeys.h.\n\nLink protocol: one bit per CPU write to $18003 (pc_ipcwr). Driver\nwrites are %000011x0: bit 1 = the data bit. A write with bit 0 set\n(%00000001) is Minerva's boot-time \"wake\" write: resync only, consume\nnothing. Bits are MSB-first. A transaction = 4-bit command nibble,\nthen 4*P parameter nibbles, then the reply bits (one reply bit\nbecomes visible on $18020 bit 7 per further write; bit 6 = IPC busy,\nclears when the IPC has consumed the bit).\n\nIPC commands (command nibble -> parameter nibble count) [C ipcmd]:\n    0 reset          1 status        2 open ser1     3 open ser2\n    4 close ser1     5 close ser2   6 read ser1     7 read ser2\n    8 read keyboard  9 keyrow(1)    10 sound(16)    11 kill sound\n    12 mdv sens(1)   13 baud(1)     14 random       15 test(2)\n\nStatus reply byte: b0 keyboard data available or key held, b1 sound\nstill playing, b4/b5 serial 1/2 input pending, b6 write-protect\nline (0), b7 0.\n\nKeyboard read (cmd 8) reply is NIBBLE-ALIGNED: first a count nibble\n(b3 = last keydef's key still held, b2-0 = number of keydefs), then\nper keydef a modifier nibble (3210 = lost/shift/ctrl/alt) followed by\na code byte (00colrow). NOTE: nibbles, not whole bytes - encoding the\ncount as a full byte desynchronises the ROM's ip_rdwr nibble reader.\n\nKey encoding [C]: 6-bit code = (7 - matrix_row) * 8 + column_bit.\nKeyboard releases are NOT reported as keydefs (the ROM's encoder\nignores the 'lost' nibble bit; a lost-key keydef would inject a\nduplicate character). 'Held' state is conveyed via the status b0 and\nthe count-nibble b3 instead.\n\"\"\"\n\n# MAME ql.cpp keyboard matrix, rows Y0..Y7, entries left = bit 0. [C]\nMATRIX = [\n    # Y0\n    ['F4', 'F1', '5', 'F2', 'F3', 'F5', '4', '7'],\n    # Y1\n    ['ENTER', 'LEFT', 'UP', 'ESC', 'RIGHT', '\\\\', 'SPACE', 'DOWN'],\n    # Y2\n    [']', 'Z', '.', 'C', 'B', '\\u00a3', 'M', \"'\"],\n    # Y3\n    ['[', 'CAPS', 'K', 'S', 'F', '=', 'G', ';'],\n    # Y4\n    ['L', '3', 'H', '1', 'A', 'P', 'D', 'J'],\n    # Y5\n    ['9', 'W', 'I', 'TAB', 'R', '-', 'Y', 'O'],\n    # Y6\n    ['8', '2', '6', 'Q', 'E', '0', 'T', 'U'],\n    # Y7\n    ['SHIFT', 'CTRL', 'ALT', 'X', 'V', '/', 'N', ','],\n]\n\n# command nibble -> (parameter nibble count, name) [C Minerva ipcmd]\nCOMMANDS = {\n    0: (0, 'reset'),\n    1: (0, 'status'),\n    2: (0, 'open_ser1'),\n    3: (0, 'open_ser2'),\n    4: (0, 'close_ser1'),\n    5: (0, 'close_ser2'),\n    6: (0, 'read_ser1'),\n    7: (0, 'read_ser2'),\n    8: (0, 'read_keyboard'),\n    9: (1, 'keyrow'),\n    10: (16, 'sound'),\n    11: (0, 'kill_sound'),\n    12: (1, 'mdv_sensitivity'),\n    13: (1, 'baud'),\n    14: (0, 'random'),\n    15: (2, 'test'),\n}\n\n_MODIFIERS = ('SHIFT', 'CTRL', 'ALT')\n\n\ndef key_code(name):\n    \"\"\"6-bit QDOS code for a matrix key name, or None. [C]\"\"\"\n    for row, cols in enumerate(MATRIX):\n        for col, key in enumerate(cols):\n            if key == name:\n                return (7 - row) * 8 + col\n    return None\n\n\ndef _bits(value, n):\n    \"\"\"MSB-first bit list of the low n bits.\"\"\"\n    return [(value >> (n - 1 - i)) & 1 for i in range(n)]\n\n\nclass IPC8049:\n    \"\"\"Functional 8049: keyboard matrix + 2-wire link protocol + speaker.\"\"\"\n\n    def __init__(self, zx8302=None):\n        self.zx8302 = zx8302\n        # link lines as the CPU sees them ($18020 b7/b6)\n        self.comdata = 1                  # released line idles high [C]\n        self.busy = 0\n        # protocol state\n        self._rx_n = 0                     # bits received this transaction\n        self._rx_bits = []                 # raw data bits (MSB-first)\n        self._cmd = None                   # command nibble once known\n        self._params_n = 0                 # parameter nibble count\n        self._reply = []                   # reply bits to serve, MSB first\n        # keyboard\n        self.keys = set()                  # names of keys held down\n        self.events = []                   # pending keydefs (code, s, c, a)\n        # sound\n        self.sound_active = 0\n        self.sound = {}                    # last sound parameter set\n        self.speaker = 0                   # buzzer level (P2.1) [S] static\n        # serial / misc\n        self.baud_code = 0\n        self.ser1_open = False\n        self.ser2_open = False\n        self._rand = 0x2A5A                # deterministic 'random' source [S]\n\n    # ------------------------------------------------- link protocol\n    def command(self, val):\n        \"\"\"CPU wrote `val` to $18003 (pc_ipcwr): one link bit. [C]\n\n        Normal driver writes are %000011x0 (bit 1 = data). A set bit 0\n        is the boot-time wake write (%00000001, Minerva writes it at\n        reset before the IPC driver starts): resync the transaction and\n        consume nothing, like the real firmware's startup handshake. [S]\n        \"\"\"\n        if val & 1:\n            self._rx_n = 0\n            self._rx_bits = []\n            self._cmd = None\n            self._reply = []\n            self.busy = 0\n            self.comdata = 1\n            return\n        bit = (val >> 1) & 1\n        self._rx_bits.append(bit)\n        self._rx_n += 1\n        n = self._rx_n\n        cmd = self._cmd\n        if cmd is None:\n            if n < 4:\n                self.busy = 0\n                self.comdata = 1\n                return\n            # command nibble complete\n            nib = 0\n            for b in self._rx_bits[:4]:\n                nib = (nib << 1) | b\n            self._cmd = nib\n            self._params_n = COMMANDS.get(nib, (0, 'unknown'))[0]\n            if self._params_n == 0:\n                self._reply = self._build_reply_outer(nib, [])\n        elif n <= 4 + 4 * self._params_n:\n            if n == 4 + 4 * self._params_n:\n                params = []\n                bits = self._rx_bits[4:]\n                for i in range(0, len(bits), 4):\n                    v = 0\n                    for b in bits[i:i + 4]:\n                        v = (v << 1) | b\n                    params.append(v)\n                self._reply = self._build_reply_outer(self._cmd, params)\n        # serve the reply bit for this write, if in the reply phase\n        r_index = n - 4 - 4 * self._params_n - 1\n        if r_index < 0 or r_index >= len(self._reply):\n            self.comdata = 1              # line released between bits [C]\n        else:\n            self.comdata = self._reply[r_index]\n        self.busy = 0                     # consumed instantly [S]\n        # transaction complete?\n        if n >= 4 + 4 * self._params_n + len(self._reply):\n            self._rx_n = 0\n            self._rx_bits = []\n            self._cmd = None\n            self._reply = []\n\n    # ------------------------------------------------- command replies\n    def _build_reply_outer(self, cmd, params):\n        \"\"\"Return the reply BIT list for a completed command. [C]\n\n        The bit lists are nibble-aligned: a byte is appended as two\n        nibbles. Encodings follow Minerva m/inc/ipcmd and ip/int.asm.\n        \"\"\"\n        out = []\n\n        def nib(v):\n            out.extend(_bits(v & 0xF, 4))\n\n        def byte(v):\n            out.extend(_bits(v & 0xFF, 8))\n\n        if cmd == 1:                       # status\n            byte(self.status_byte())\n        elif cmd == 8:                     # read keyboard\n            count = min(len(self.events), 7)\n            held = 1 if self.keys else 0\n            nib((held << 3) | count)\n            for i in range(count):\n                code, s, c, a = self.events.pop(0)\n                nib((s << 2) | (c << 1) | a)\n                byte(code)\n        elif cmd == 9:                     # keyrow: param = row\n            byte(self.read_row(7 - (params[0] & 7)))\n        elif cmd == 10:                    # sound: 8 parameter bytes\n            for i in range(8):\n                v = (params[2 * i] << 4) | params[2 * i + 1]\n                self.sound[i] = v\n            self.sound_active = 1\n        elif cmd == 11:                    # kill sound\n            self.sound_active = 0\n            self.speaker = 0\n        elif cmd == 13:                    # baud\n            self.baud_code = params[0] & 3\n        elif cmd == 14:                    # random: two bytes [S]\n            self._rand = (self._rand * 1103515245 + 12345) & 0xFFFFFFFF\n            byte((self._rand >> 8) & 0xFF)\n            byte(self._rand & 0xFF)\n        elif cmd == 15:                    # test: echo the byte back [C]\n            # standard IPC echoes the two parameter nibbles as a byte;\n            # the Hermes IPC complements it - Minerva expects standard.\n            byte((params[0] << 4) | params[1])\n        elif cmd in (2, 3):                # open serial channels\n            if cmd == 2:\n                self.ser1_open = True\n            else:\n                self.ser2_open = True\n        elif cmd in (4, 5):\n            if cmd == 4:\n                self.ser1_open = False\n            else:\n                self.ser2_open = False\n        elif cmd == 6 or cmd == 7:         # read serial: nothing pending [S]\n            nib(0)\n        return out\n\n    def status_byte(self):\n        st = 0\n        if self.events or self.keys:\n            st |= 0x01                     # keyboard data available / held\n        if self.sound_active:\n            st |= 0x02\n        # b4/b5 serial pending, b6 wp line, b7 zero: [S] nothing pending\n        return st\n\n    # -------------------------------------------------------- keyboard\n    def press(self, name):\n        if name in self.keys:\n            return\n        self.keys.add(name)\n        code = key_code(name)\n        if code is None:\n            return\n        s = 1 if 'SHIFT' in self.keys else 0\n        c = 1 if 'CTRL' in self.keys else 0\n        a = 1 if 'ALT' in self.keys else 0\n        if name in _MODIFIERS:\n            return                         # modifiers affect later keydefs\n        self.events.append((code, s, c, a))\n\n    def release(self, name):\n        # Releases are NOT reported as keydefs (see module docstring).\n        self.keys.discard(name)\n\n    def read_row(self, row):\n        \"\"\"8-bit column mask of pressed keys in matrix row 0-7. [C]\"\"\"\n        mask = 0\n        for col, name in enumerate(MATRIX[row]):\n            if name and name in self.keys:\n                mask |= 1 << col\n        return mask\n","file_size_bytes":10367,"returned_bytes":10367,"offset":0,"lines_read":273,"was_truncated":false,"total_lines":273,"next_offset":null}
+"""IPC 8049: keyboard, sound and serial-link functional model. [C]
+
+Bit-granular 2-wire link protocol, per Minerva m/inc/ipcmd + m/ip/int.asm
+(ip_adcmd/ip_cmd/ip_rdwr) and sQLux ipc.c (ZX8302 side):
+
+  * The 68008 sends ONE bit per write to pc_ipcwr ($18003): the byte is
+    %11x0 with the data bit in bit 1. Data is sent MSB first.
+  * After each write, bit 6 of pc_ipcrd ($18020) reads busy; it clears
+    when the IPC has consumed the bit. Bit 7 then holds the IPC's answer
+    bit (the COMDATA line is a wired AND: while the ROM sends command or
+    parameter bits the line reads 1).
+  * Command grammar (4-bit command nibble, then params/answers):
+      0  reset IPC software
+      1  status      -> answer byte (bit0 keyboard pending, bit1 sound,
+                        bit3 key held, bit4/5 serial 1/2, bit6 write protect)
+      8  read keyboard -> nibble (msb: last keydef still held, bits 2-0:
+                        count) then per keydef: nibble 3210 = lsca
+                        (lost, shift, ctrl, alt) + byte = key number
+                        (bits 5-3 keyrow row, bits 2-0 bit within row)
+      9  keyrow      -> 4-bit param (row), answer byte of keys held
+      10 sound on    -> 64 parameter bits
+      11 sound off
+      13 baud        -> 4-bit param
+      15 test        -> 8-bit param, answers the same byte back
+
+Keyboard key numbers follow the Minerva keytab (m/tb/kbd.asm): the ROM
+encodes (key number, shift/ctrl/alt) into QDOS key codes itself, so this
+model only supplies raw matrix positions. KEYROW is the physical matrix
+from that table; the first line (row 7... line 1 of keytab) carries
+SHIFT/CTRL/ALT at bits 0-2 [C].
+
+Timing: bits are instantaneous (no bit-clock delays) [S]; the ROM polls
+the keyboard once per frame interrupt, so key delivery is frame-granular.
+"""
+
+# Physical matrix from Minerva keytab [C]. KEYROW[row] = 8 names, bit order
+# 0..7 = key number bits 2..0 within the row selected by key number bits
+# 5-3. Row 0 is keytab's last line; row 7 its first.
+KEYROW = [
+    ['F4', 'F1', '5', 'F2', 'F3', 'F5', '4', '7'],            # keytab line 8
+    ['ENTER', 'LEFT', 'DOWN', 'ESC', 'RIGHT', 'BACKSLASH', 'SPACE', 'UP'],
+    [']', 'Z', 'DOT', 'C', 'B', 'GRAVE', 'M', 'QUOTE'],
+    ['[', 'CAPS', 'K', 'S', 'F', 'EQUAL', 'G', 'SEMICOLON'],
+    ['L', '3', 'H', '1', 'A', 'P', 'D', 'J'],
+    ['9', 'W', 'I', 'TAB', 'R', 'MINUS', 'Y', 'O'],
+    ['8', '2', '6', 'Q', 'E', '0', 'T', 'U'],
+    ['SHIFT', 'CTRL', 'ALT', 'X', 'V', 'SLASH', 'N', 'COMMA'],
+]
+
+# name -> (row, bit) i.e. key number = row*8 + bit [C]
+KEYPOS = {name: (row, bit)
+          for row, keys in enumerate(KEYROW)
+          for bit, name in enumerate(keys)}
+
+MODIFIERS = ('SHIFT', 'CTRL', 'ALT')
+
+# IPC command nibbles [C: Minerva m/inc/ipcmd]
+CMD_RESET = 0
+CMD_STATUS = 1
+CMD_RDKB = 8
+CMD_KBDR = 9
+CMD_SOUND_ON = 10
+CMD_SOUND_OFF = 11
+CMD_BAUD = 13
+CMD_TEST = 15
+
+MAX_KEYDEFS = 7                       # keydef buffer depth [C: count is 3 bits]
+
+
+class IPC8049:
+    """Functional 8049: bit-granular link protocol + keyboard + speaker."""
+
+    def __init__(self, zx8302=None):
+        self.zx8302 = zx8302
+        # link state, as seen through $18020
+        self.busy = 0                 # bit 6: set while a bit is consumed
+        self.comdata = 1              # bit 7: answer line (idle high)
+        # protocol parser
+        self._state = 'cmd'           # 'cmd' | 'param' | 'answer'
+        self._cmd_bits = []
+        self._param_bits = []
+        self._param_need = 0
+        self._param_kind = None
+        self._answer = []             # pending answer bits, MSB first
+        # keyboard
+        self.matrix = [0] * 8         # row -> bit mask of keys held
+        self.keydefs = []              # pending (key number, sca) events
+        self._lost = False             # keydefs dropped (overflow flag)
+        self._last_code = None         # key number of last queued keydef
+        self._mods = 0                 # shift<<2 | ctrl<<1 | alt
+        # sound
+        self.sound_on = False
+        # serial / misc
+        self.baud_code = 0
+
+    # ---------------------------------------------------- link protocol
+    def link_write(self, val):
+        """Write to $18003: one data bit (bit 1 of the container)."""
+        bit = (val >> 1) & 1
+        self.busy = 2
+        if self._state == 'answer' and self._answer:
+            self.comdata = self._answer.pop(0)
+            if not self._answer:
+                self._state = 'cmd'
+        elif self._state == 'answer':
+            # the ROM read more bits than the grammar provides
+            self.comdata = 1
+            self._state = 'cmd'
+        elif self._state == 'cmd':
+            self.comdata = 1
+            self._cmd_bits.append(bit)
+            if len(self._cmd_bits) >= 4:
+                nib = 0
+                for b in self._cmd_bits:
+                    nib = (nib << 1) | b
+                self._cmd_bits = []
+                self._dispatch(nib)
+        else:                                # 'param'
+            self.comdata = 1
+            self._param_bits.append(bit)
+            if len(self._param_bits) >= self._param_need:
+                bits, self._param_bits = self._param_bits, []
+                self._param_done(bits)
+        self.busy = 0                        # instantaneous [S]
+
+    def _push_answer(self, value, nbits):
+        """Queue an n-bit answer value, MSB first."""
+        for i in range(nbits - 1, -1, -1):
+            self._answer.append((value >> i) & 1)
+        self._state = 'answer'
+
+    def _dispatch(self, nib):
+        if nib == CMD_RESET:
+            self.keydefs = []
+            self._lost = False
+            self._state = 'cmd'
+        elif nib == CMD_STATUS:
+            self._push_answer(self.status_byte(), 8)
+        elif nib == CMD_RDKB:
+            self._push_keyboard_answer()
+        elif nib == CMD_KBDR:
+            self._state = 'param'
+            self._param_need = 4
+            self._param_kind = 'kbdr'
+        elif nib == CMD_SOUND_ON:
+            self._state = 'param'
+            self._param_need = 64
+            self._param_kind = 'sound'
+        elif nib == CMD_SOUND_OFF:
+            self.sound_on = False
+            self._state = 'cmd'
+        elif nib == CMD_BAUD:
+            self._state = 'param'
+            self._param_need = 4
+            self._param_kind = 'baud'
+        elif nib == CMD_TEST:
+            self._state = 'param'
+            self._param_need = 8
+            self._param_kind = 'test'
+        else:
+            self._state = 'cmd'              # unknown: ignore [S]
+
+    def _param_done(self, bits):
+        kind = self._param_kind
+        self._param_kind = None
+        val = 0
+        for b in bits:
+            val = (val << 1) | b
+        if kind == 'kbdr':
+            self._push_answer(self.matrix[val & 7], 8)
+        elif kind == 'sound':
+            self.sound_on = True             # durations not modelled [S]
+            self._state = 'cmd'
+        elif kind == 'baud':
+            self.baud_code = val & 7
+            self._state = 'cmd'
+        elif kind == 'test':
+            self._push_answer(val & 0xFF, 8)
+        else:
+            self._state = 'cmd'
+
+    # ------------------------------------------------------- status/kbd
+    def any_key_held(self):
+        return any(self.matrix)
+
+    def status_byte(self):
+        b = 0
+        if self.keydefs or self.any_key_held():
+            b |= 0x01                       # ipc..kb: data or key held
+        if self.sound_on:
+            b |= 0x02                       # ipc..so
+        if self.any_key_held():
+            b |= 0x08                       # key held
+        # bit4/5 serial pending, bit6 write protect: 0 (no serial model)
+        return b
+
+    def _push_keyboard_answer(self):
+        count = min(len(self.keydefs), MAX_KEYDEFS)
+        held = (self._last_code is not None
+                and (self.matrix[self._last_code >> 3]
+                     >> (self._last_code & 7)) & 1)
+        nib = (1 if held else 0) << 3 | count
+        stream = [(nib >> 3) & 1, (nib >> 2) & 1, (nib >> 1) & 1, nib & 1]
+        lost = self._lost
+        self._lost = False
+        for i in range(count):
+            code, sca = self.keydefs[i]
+            # the lost flag is reported on the last keydef only [C: ipcmd]
+            n = (sca & 0x0F) | (0x08 if (lost and i == count - 1) else 0)
+            stream += [(n >> 3) & 1, (n >> 2) & 1, (n >> 1) & 1, n & 1]
+            stream += [(code >> i2) & 1 for i2 in range(7, -1, -1)]
+        # any keydefs beyond the 7-keydef batch stay queued for the next
+        # poll (the real IPC drops them, but the ROM re-polls anyway) [S]
+        self.keydefs = self.keydefs[count:]
+        self._answer = stream
+        self._state = 'answer'
+
+    # -------------------------------------------------------- keyboard
+    def press(self, name):
+        pos = KEYPOS.get(name)
+        if pos is None:
+            return
+        row, bit = pos
+        self.matrix[row] |= 1 << bit
+        if name in MODIFIERS:
+            if name == 'SHIFT':
+                self._mods |= 0x04
+            elif name == 'CTRL':
+                self._mods |= 0x02
+            else:
+                self._mods |= 0x01
+            return
+        code = (row << 3) | bit
+        self._last_code = code
+        if len(self.keydefs) >= MAX_KEYDEFS:
+            self.keydefs.pop(0)              # drop oldest, set lost flag
+            self._lost = True
+        self.keydefs.append((code, self._mods))
+
+    def release(self, name):
+        pos = KEYPOS.get(name)
+        if pos is None:
+            return
+        row, bit = pos
+        self.matrix[row] &= ~(1 << bit)
+        if name in MODIFIERS:
+            if name == 'SHIFT':
+                self._mods &= ~0x04
+            elif name == 'CTRL':
+                self._mods &= ~0x02
+            else:
+                self._mods &= ~0x01
+
+    def is_down(self, name):
+        pos = KEYPOS.get(name)
+        return pos is not None and bool(self.matrix[pos[0]] >> pos[1] & 1)
+
+    # kept for the (unused) lost-keys flag: reported in the next keydef [C]
+    def _current_lost(self):
+        lost = self._lost
+        self._lost = False
+        return lost
