@@ -580,6 +580,29 @@ class TestMisc(unittest.TestCase):
         cpu.step()
         self.assertEqual(cpu.d[0], 5)
 
+    def test_addx_memory_form_is_mode_1(self):
+        """ADDX/SUBX memory form is mode 001 (An direct, repurposed);
+        mode 100 is the legal ADD.L Dn,-(An). ROM evidence: Minerva
+        1.98a1 $42C2 = DFA1 = ADD.L D7,-(A1) must NOT touch A7."""
+        cpu, bus = make_cpu([0xDFA1])         # add.l d7,-(a1)
+        cpu.a[7] = 0x800
+        cpu.a[1] = 0x500
+        cpu.d[7] = 0x10
+        bus.mem[0x4FC:0x500] = b'\x00\x00\x01\x00'
+        cpu.step()
+        self.assertEqual(cpu.a[7], 0x800)      # supervisor stack untouched
+        self.assertEqual(cpu.a[1], 0x4FC)
+        self.assertEqual(int.from_bytes(bus.mem[0x4FC:0x500], 'big'),
+                         0x110)
+        cpu, _ = make_cpu([0xD589])            # addx.l -(a1),-(a2)
+        cpu.a[1] = 0x500
+        cpu.a[2] = 0x400
+        cpu.x = 0
+        cpu.d[1] = 0
+        cpu.d[2] = 0
+        cpu.step()
+        self.assertEqual((cpu.a[1], cpu.a[2]), (0x4FC, 0x3FC))
+
     def test_shifts(self):
         cpu, _ = make_cpu([0xE388])           # lsl.l #1,d0
         cpu.d[0] = 5

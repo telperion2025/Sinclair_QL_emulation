@@ -1130,7 +1130,15 @@ class CPU:
         dirbit = (op >> 8) & 1
         if ss == 3:                           # ADDA/SUBA (bit8: W/L)
             return functools.partial(self._op_adda, op, kind)
-        if dirbit and m in (0, 4):            # ADDX / SUBX
+        if dirbit and m in (0, 1):            # ADDX / SUBX (memory form
+            # is mode 001 - An direct is illegal for ADD Dn,<ea> and the
+            # 68000 repurposes it for ADDX/SUBX -(Ay),-(Ax). Mode 100 is
+            # the legal ADD.L Dn,-(An). ROM evidence: Minerva 1.98a1 ROM1
+            # $42C2 = DFA1 = ADD.L D7,-(A1) (SuperBASIC bv bunch-chain
+            # walk) decoded as ADDX decremented A7 4 bytes per loop
+            # iteration; the leaked supervisor stack made the block's
+            # final RTE pop PC $43F00000 and the boot died in an illegal-
+            # instruction loop. [C]
             return functools.partial(self._op_addx, op, kind == 'add')
         if dirbit:
             return functools.partial(self._op_dir, op, kind)
