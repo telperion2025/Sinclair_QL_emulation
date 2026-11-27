@@ -367,8 +367,11 @@ class TestException(unittest.TestCase):
         cpu.step()                            # fine
         cpu2, _ = make_cpu([0x3010])          # move.w (a0),d0 with odd a0
         cpu2.a[0] = 0x2001
-        with self.assertRaises(AddressError):
-            cpu2.step()
+        pc0 = cpu2.pc
+        cpu2.step()
+        self.assertEqual(cpu2.pc, cpu2.rd32(0x0C))  # vector 3 handler
+        # frame layout: [a7]=SR, [a7+2..5]=faulting PC
+        self.assertEqual(cpu2.rd32((cpu2.a[7] + 2) & 0xFFFFFFFF), pc0)
 
 
 class TestMisc(unittest.TestCase):

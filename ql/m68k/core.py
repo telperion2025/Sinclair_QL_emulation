@@ -22,10 +22,17 @@ per-instruction internal cycle costs, and flag edge cases on ROX count 0.
 import functools
 
 BYTE, WORD, LONG = 1, 2, 4
-S_ALU = {0: LONG, 1: BYTE, 2: WORD}        # groups 0..D ALU forms
-S_1OP = {0: BYTE, 1: WORD, 2: LONG}        # group 4 + ADDX/SUBX/shifts
+S_1OP = {0: BYTE, 1: WORD, 2: LONG}        # bits 7-6: 00=B 01=W 10=L
+# This map is shared by group 4, the immediate group, ADDX/SUBX,
+# ADDQ/SUBQ and the register-ALU groups 8/9/B/C/D. Bit 8 of those
+# opcodes is NOT part of the size: it selects the variant (ADDX vs
+# ADD, CMPA.W vs CMPA.L, EOR direction, MUL/DIV), so the size is
+# always bits 7-6 in the same B/W/L order. [C] verified against
+# the PM ROM memory-test stream (CMP.L (A5)+,D2 = 0xB49D) and the
+# JM disassembly in resources/.
 MASK = {BYTE: 0xFF, WORD: 0xFFFF, LONG: 0xFFFFFFFF}
 
+V_ADDRESS = 3
 V_ILLEGAL = 4
 V_ZERODIV = 5
 V_CHK = 6
@@ -395,7 +402,13 @@ class CPU:
         if fn is None:
             fn = self._classify(op)
             self._dispatch[op] = fn
-        fn()
+        try:
+            fn()
+        except AddressError:
+            # A word/longword access to an odd address is a group-0
+            # address-error exception on the 68008, not a Python
+            # crash. The stacked PC is the faulting instruction.
+            self.exception(V_ADDRESS, pushed_pc=pc0)
         if traced:
             self.exception(V_TRACE, pushed_pc=pc0)
 
@@ -603,7 +616,11 @@ class CPU:
             if ss == 3:
                 return functools.partial(self._op_move_sr_from, op, False)
             return functools.partial(self._op_negx, op)
-        if nib == 0x1:                         # CHK / LEA
+        if nib & 1:                           # CHK / LEA: bits 9-8 carry
+            # the *destination register*, not a size, so every ODD
+            # nibble (0x4100, 0x4300, ... 0x4F00) belongs to this
+            # pair. CHK uses ss==2, LEA ss==3; anything else is
+            # illegal on the 68000.
             if ss == 2:
                 return functools.partial(self._op_chk, op)
             if ss == 3:
@@ -615,10 +632,10 @@ class CPU:
             if ss == 3:
                 return functools.partial(self._op_move_sr_to, op, True)
             return functools.partial(self._op_neg, op)
-        if nib == 0x6:                         # MOVE to SR
+        if nib == 0x6:                         # NOT / MOVE to SR
             if ss == 3:
                 return functools.partial(self._op_move_sr_to, op, False)
-            return functools.partial(self._op_illegal, op)
+            return functools.partial(self._op_not, op)
         if nib == 0x8:                         # NBCD/SWAP/PEA/EXT/MOVEM-store
             if ss == 0:
                 return functools.partial(self._op_nbcd, op)
@@ -698,6 +715,16 @@ class CPU:
         self._flags_sub(val, 0, MASK[size])
         self.x = self.c
         self.write_ea(size, ea, (-val) & MASK[size])
+
+    def _op_not(self, op):
+        # NOT <ea>: logical complement. C and V are always cleared;
+        # X is NOT affected (unlike NEG).
+        size = S_1OP[(op >> 6) & 3]
+        ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
+        val = self.read_ea(size, ea)
+        res = (~val) & MASK[size]
+        self._flags_logic(res, MASK[size])
+        self.write_ea(size, ea, res)
 
     def _op_swap(self, op):
         r = op & 7
@@ -953,7 +980,7 @@ class CPU:
 
     def _op_q(self, op, add):
         data = ((op >> 9) & 7) or 8
-        size = S_ALU[(op >> 6) & 3]
+        size = S_1OP[(op >> 6) & 3]
         m, reg = (op >> 3) & 7, op & 7
         if m == 1:                            # to An: no flags, whole reg
             if add:
@@ -1047,12 +1074,12 @@ class CPU:
         return functools.partial(self._op_ea_dn, op, kind)
 
     def _op_ea_dn(self, op, kind):
-        size = S_ALU[(op >> 6) & 3]
+        size = S_1OP[(op >> 6) & 3]
         dn = (op >> 9) & 7
+        # Mode 1 (An) is a legal *source* for the data ALU groups:
+        # SUB.L A6,D0 = 0x908E reads the full register. Only An as a
+        # destination is illegal, handled in _op_dir.
         ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
-        if ea[0] == 'a':
-            self._op_illegal(op)
-            return
         val = self.read_ea(size, ea)
         reg = self.d[dn] & MASK[size]
         mask = MASK[size]
@@ -1071,7 +1098,7 @@ class CPU:
         self.d[dn] = (self.d[dn] & ~mask) | res
 
     def _op_dir(self, op, kind):
-        size = S_ALU[(op >> 6) & 3]
+        size = S_1OP[(op >> 6) & 3]
         dn = (op >> 9) & 7
         m, reg = (op >> 3) & 7, op & 7
         if m == 1:

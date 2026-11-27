@@ -36,8 +36,8 @@ class QLMachine:
 
     # ------------------------------------------------------------- ROM
     def load_rom(self, data):
-        if len(data) != 0x4000:
-            raise ValueError('ROM must be 0x4000 bytes')
+        if len(data) not in (0x4000, 0xC000):
+            raise ValueError('ROM must be 0x4000 or 0xC000 bytes')
         self.bus.load_rom(data)
 
     # ------------------------------------------------------------- run

@@ -13,7 +13,8 @@ The ROM is NEVER committed to the repo. It is loaded from a user-supplied
 file at runtime (see ql/sys/rom.py and roms/ROM_README.md).
 """
 
-ROM_SIZE = 0x4000                 # 16KB
+ROM_SIZE = 0x4000                 # standard 16KB QDOS ROM
+ROM_REGION = 0xC000               # full ROM space 0x00000-0x0BFFF
 CART_BASE = 0x0C000
 IO_BASE = 0x18000
 IO_SIZE = 0x400
@@ -42,21 +43,27 @@ class MemoryMap:
 
     def __init__(self, zx8302):
         self.rom = bytearray(ROM_SIZE)
+        self.rom_size = ROM_SIZE
         self.cart = None                     # bytearray or None
         self.ram = bytearray(RAM_SIZE)
         self.zx8302 = zx8302
         self.rom_loaded = False
 
     def load_rom(self, data):
-        if len(data) != ROM_SIZE:
+        if len(data) not in (ROM_SIZE, ROM_REGION):
             raise ValueError(
-                'ROM must be exactly 0x4000 bytes (16KB), got 0x%x' % len(data))
+                'ROM must be 0x4000 (16KB) or 0xC000 (48KB) bytes, '
+                'got 0x%x' % len(data))
         self.rom = bytearray(data)
+        self.rom_size = len(data)
         self.rom_loaded = True
 
     # ------------------------------------------------------------ decode
     def _rom_at(self, addr):
-        return self.rom[addr & (ROM_SIZE - 1)]
+        # 16KB images mirror 3x across the 48KB ROM region (standard
+        # QL); 48KB dumps (AH/PM/Minerva preservation images) fill it
+        # exactly.
+        return self.rom[addr % self.rom_size]
 
     def read8(self, addr):
         addr &= 0xFFFFF

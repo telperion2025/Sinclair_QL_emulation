@@ -8,6 +8,15 @@ the emulator never runs on a guessed or corrupt image.
 import hashlib
 
 ROM_SIZE = 0x4000
+ROM_REGION = 0xC000                # 48KB full-region preservation dumps
+
+# Known QL ROM images, MD5-verified on load. [C] computed from the
+# user-supplied dumps in the resources collection (2026-11-27).
+KNOWN_ROMS = {
+    'PM':  'd70d5ade866aba340d19a815ccd18886',   # QDOS 1.02 / PM
+    'AH':  'e162fceef4e435a94cc5476c7785b1e3',   # Sinclair AH
+    'Minerva 1.97': 'fe775ffe55f4601c90f893a0a179913a',
+}   # JM / JS md5s: still to be pinned when a dump is supplied
 
 # Known QL ROM images (verified against published checksums). [S]
 KNOWN_ROMS = {
@@ -23,8 +32,8 @@ class ROMError(Exception):
 def load_rom(path, expected_md5=None):
     with open(path, 'rb') as f:
         data = f.read()
-    if len(data) != ROM_SIZE:
-        raise ROMError('ROM must be exactly 0x4000 bytes, got 0x%x' % len(data))
+    if len(data) not in (ROM_SIZE, ROM_REGION):
+        raise ROMError('ROM must be 0x4000 or 0xC000 bytes, got 0x%x' % len(data))
     md5 = hashlib.md5(data).hexdigest()
     if expected_md5 and md5 != expected_md5:
         raise ROMError('ROM MD5 mismatch: got %s' % md5)
