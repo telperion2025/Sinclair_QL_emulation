@@ -23,6 +23,9 @@ KNOWN_ROMS = {
     'AH':  'e162fceef4e435a94cc5476c7785b1e3',   # Sinclair AH
     'Minerva 1.97': 'fe775ffe55f4601c90f893a0a179913a',
     'Minerva 1.98a1': '42b8fbd18b0efe5b6c6072929887b053',  # GPL (sQLux)
+    'IPC 8049': '8087905dd78bcd32c09472e5d1f51ba1',  # reconstructed from
+                 # the JV 970715 Reeves disassembly via ipcrom_extract.py;
+                 # tail $7F0-$7FF unlisted padding (never executed)
 }   # JM / JS md5s: still to be pinned when a dump is supplied
 
 
