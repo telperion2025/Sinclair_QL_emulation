@@ -9,7 +9,10 @@ from ql.chips.zx8302 import (ZX8302, INT_FRAME, INT_TRANSMIT, INT_GAP,
 from ql.chips.zx8301 import ZX8301, ROW_BYTES, MODE4_W, MODE4_H
 from ql.ipc.ipc8049 import IPC8049, KEYPOS
 from ql.sys.keyboard import Keyboard
-from ql.sys.mdv import MicrodriveCartridge, Microdrive, SECTOR_BYTES
+from ql.sys.mdv import (MicrodriveCartridge, Microdrive, SECTOR_BYTES,
+                        SECTORS, IMAGE_BYTES, HEADER, H_FLAG, H_SECTOR,
+                        H_NAME, DATA, DAT_CK, BLK_HEADER, BLK_CK,
+                        checksum, read_le16, store_le16)
 from ql.sys.qlbus import QLMachine, CYCLES_PER_FRAME
 from ql.m68k.core import CPU
 
@@ -539,14 +542,72 @@ class TestMachine(unittest.TestCase):
 
 
 class TestMDV(unittest.TestCase):
-    def test_cartridge_size(self):
+    """686-byte-sector .mdv container model [C: Minerva md/write.asm,
+    md/formt.asm, md/read.asm; cross-ref qlay.c + sQLux mdv.c]."""
+
+    def _make_sector(self, number=0, name='mdv1_', data=b'',
+                     file_no=0xFD, block=0x00):
+        """Build one fully valid 686-byte sector at image position 0."""
         cart = MicrodriveCartridge()
-        self.assertEqual(len(cart.data),
-                         SECTOR_BYTES * 255 * 2)
+        mv = cart.raw_sector(0)
+        mv[10] = mv[11] = 0xFF                       # header sync
+        mv[H_FLAG] = 0xFF
+        mv[H_SECTOR] = number
+        mv[HEADER + 2:HEADER + 12] = name.ljust(10).encode('ascii')
+        mv[HEADER + 12] = 0x12                        # random bytes
+        mv[HEADER + 13] = 0x34
+        store_le16(cart.data, 26,
+                   checksum(mv[HEADER:26]))           # header ck, LSB first
+        mv[38] = mv[39] = 0xFF                       # block sync
+        mv[BLK_HEADER] = file_no
+        mv[BLK_HEADER + 1] = block
+        store_le16(cart.data, BLK_CK,
+                   checksum(mv[BLK_HEADER:BLK_CK]))
+        mv[50] = mv[51] = 0xFF                       # data sync
+        payload = data.ljust(512, b'\x00')[:512]
+        mv[DATA:DATA + 512] = payload
+        store_le16(cart.data, DAT_CK, checksum(mv[DATA:DAT_CK]))
+        mv[566:686] = b'\x5A' * 120                  # gap filler [S]
+        return cart
+
+    def test_cartridge_size(self):
+        # 255 sectors x 686 bytes, single tape loop [C]
+        cart = MicrodriveCartridge()
+        self.assertEqual(len(cart.data), IMAGE_BYTES)
+        self.assertEqual(IMAGE_BYTES, SECTOR_BYTES * SECTORS)
+        self.assertEqual(IMAGE_BYTES, 174930)
+
+    def test_rejects_wrong_size(self):
+        with self.assertRaises(ValueError):
+            MicrodriveCartridge(b'\x00' * (IMAGE_BYTES - 1))
+
+    def test_header_fields_parse(self):
+        cart = self._make_sector(number=42, name='mycar')
+        self.assertEqual(cart.sector_number(0), 42)
+        self.assertEqual(cart.medium_name(0), 'mycar')
+        self.assertTrue(cart.data_ck_ok(0))
+        # data checksum law: 0x0F0F + sum, stored LSB first [C md/read.asm]
+        mv = cart.raw_sector(0)
+        self.assertEqual(read_le16(cart.data, DAT_CK),
+                         (0x0F0F + sum(mv[DATA:DAT_CK])) & 0xFFFF)
+        # block header record: file number, block number [C serve.asm]
+        self.assertEqual((mv[BLK_HEADER], mv[BLK_HEADER + 1]), (0xFD, 0x00))
+
+    def test_bad_data_checksum_detected(self):
+        cart = self._make_sector()
+        cart.data[DATA + 5] ^= 0xFF                   # corrupt payload
+        self.assertFalse(cart.data_ck_ok(0))
+
+    def test_scattered_sector_numbers(self):
+        # Format assigns numbers as the tape spins: image position !=
+        # sector number [C: formt.asm "255 down to 0", verified on dumps]
+        cart = self._make_sector(number=200)
+        self.assertEqual(cart.sector_at(200), 0)
+        self.assertIsNone(cart.sector_at(199))
 
     def test_read_track_stream(self):
-        cart = MicrodriveCartridge()
-        cart.data[0] = 0xAA
+        cart = self._make_sector()                   # sector 0 is valid
+        cart.data[0] = 0xAA                          # preamble byte 0
         mdv = Microdrive(cart)
         # one select clock (pc.selec = sel+sclk high, then sclk low)
         # selects drive 1 and starts its motor [C md/sedes.asm]
@@ -555,6 +616,18 @@ class TestMDV(unittest.TestCase):
         self.assertEqual(mdv.motor, 1)
         self.assertEqual(mdv.read_track(1), 0xAA)
         self.assertEqual(mdv.read_track(1), 0x00)
+        self.assertEqual(mdv.read_track(1), 0x00)
+
+    def test_read_track_wraps_whole_tape(self):
+        # Single tape loop: reading past sector 254 returns to 0 [C]
+        cart = MicrodriveCartridge()
+        mdv = Microdrive(cart)
+        mdv.control(0x03)
+        mdv.control(0x01)
+        mdv.sector = SECTORS - 1
+        mdv.byte_pos = SECTOR_BYTES - 1
+        mdv.read_track(1)                             # consume last byte
+        self.assertEqual((mdv.sector, mdv.byte_pos), (0, 0))
 
     def test_no_motor_idle(self):
         cart = MicrodriveCartridge()
