@@ -105,6 +105,13 @@ flags them `data_ck=BAD`.
 
 - Container model (686 x 255, single tape), header parsing, checksum
   helpers, scattered-number lookup: implemented (`ql/sys/mdv.py`).
+- `QLMachine.attach_mdv(data)` / `detach_mdv()` insert and remove a
+  cartridge at machine level; headless `--mdv` loads a real dump
+  (verified with `ABA245.mdv`). Opt-in test: `QL_MDV_DUMP=<path>`.
+- ROM-level reads (md_serve/md_sectr through the gap server) are the
+  next milestone; with a cartridge attached the gap-interrupt model is
+  still the empty-drive one, so a boot-time mdv1_ open will stall until
+  the cartridge-present gap law is implemented. [TBD]
 - `ql/tools/mdvtool.py` creates and inspects images (per-sector
   header fields + data-checksum validation).
 - Bit-level GAP/preamble timing, erase/write pulses, MDV bitstream

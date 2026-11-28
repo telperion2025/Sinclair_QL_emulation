@@ -78,6 +78,30 @@ def checksum(data, seed=CK_SEED):
     return (seed + sum(data)) & 0xFFFF
 
 
+def build_sector(number=0, name='mdv1_', data=b'', file_no=0xFD,
+                 block=0x00, random_id=b'\x12\x34'):
+    """Build one fully valid 686-byte sector (tape order position)
+    [C: layout + checksum laws above]. Used by tests, mdvtool and the
+    synthetic-image builders; also documents the format in code."""
+    data = bytes(data)[:512].ljust(512, b'\x00')
+    sec = bytearray(SECTOR_BYTES)
+    sec[10] = sec[11] = 0xFF                    # header sync
+    sec[H_FLAG] = 0xFF
+    sec[H_SECTOR] = number
+    sec[H_NAME:H_NAME + 10] = name.encode('ascii')[:10].ljust(10)
+    sec[H_RANDOM:H_RANDOM + 2] = bytes(random_id)[:2]
+    store_le16(sec, HDR_CK, checksum(sec[HEADER:HDR_CK]))
+    sec[38] = sec[39] = 0xFF                   # block sync
+    sec[BLK_HEADER] = file_no
+    sec[BLK_HEADER + 1] = block
+    store_le16(sec, BLK_CK, checksum(sec[BLK_HEADER:BLK_CK]))
+    sec[50] = sec[51] = 0xFF                   # data sync
+    sec[DATA:DATA + 512] = data
+    store_le16(sec, DAT_CK, checksum(sec[DATA:DAT_CK]))
+    sec[GAP:SECTOR_BYTES] = b'\x5A' * (SECTOR_BYTES - GAP)   # [S]
+    return bytes(sec)
+
+
 def read_le16(data, off):
     """Read a little-endian (LSB-first) 16-bit tape word [C]."""
     return data[off] | (data[off + 1] << 8)

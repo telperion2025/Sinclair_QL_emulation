@@ -43,6 +43,24 @@ class QLMachine:
         self.frames = 0
         self._trace = None
 
+    # ------------------------------------------------------------- MDV
+    def attach_mdv(self, data):
+        """Insert a .mdv cartridge image (raw bytes, 255 x 686) into
+        drive 1 [C: container format pinned in ql/sys/mdv.py]. Replaces
+        the empty drive attached at construction. The ROM sees the
+        cartridge through the ZX8302 MDV data registers (0x18022 /
+        0x18023) once it selects the drive via the pc_mctrl chain.
+        """
+        from ql.sys.mdv import MicrodriveCartridge, Microdrive
+        cart = MicrodriveCartridge(data) if not isinstance(
+            data, MicrodriveCartridge) else data
+        self.zx8302.mdv = Microdrive(cart)
+
+    def detach_mdv(self):
+        """Remove the cartridge (drive electronics remain)."""
+        from ql.sys.mdv import Microdrive
+        self.zx8302.mdv = Microdrive(None)
+
     # ------------------------------------------------------------- ROM
     def load_rom(self, data):
         if len(data) not in (0x4000, 0xC000):

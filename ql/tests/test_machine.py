@@ -12,7 +12,7 @@ from ql.sys.keyboard import Keyboard
 from ql.sys.mdv import (MicrodriveCartridge, Microdrive, SECTOR_BYTES,
                         SECTORS, IMAGE_BYTES, HEADER, H_FLAG, H_SECTOR,
                         H_NAME, DATA, DAT_CK, BLK_HEADER, BLK_CK,
-                        checksum, read_le16, store_le16)
+                        checksum, read_le16, store_le16, build_sector)
 from ql.sys.qlbus import QLMachine, CYCLES_PER_FRAME
 from ql.m68k.core import CPU
 
@@ -628,6 +628,76 @@ class TestMDV(unittest.TestCase):
         mdv.byte_pos = SECTOR_BYTES - 1
         mdv.read_track(1)                             # consume last byte
         self.assertEqual((mdv.sector, mdv.byte_pos), (0, 0))
+
+
+class TestMDVLoad(unittest.TestCase):
+    """Milestone 36: loading a real-format .mdv dump into the machine
+    [C: container model in ql/sys/mdv.py; docs/ql/mdv-format.md]."""
+
+    def _valid_cart(self):
+        """255-sector image with valid headers in scattered tape order
+        (position i holds sector (255 - i) % 255, like a format run)."""
+        img = bytearray(IMAGE_BYTES)
+        for pos in range(SECTORS):
+            img[pos * SECTOR_BYTES:(pos + 1) * SECTOR_BYTES] = build_sector(
+                number=(SECTORS - pos) % SECTORS, name='testmdv')
+        return MicrodriveCartridge(bytes(img))
+
+    def test_attach_mdv_loads_and_streams(self):
+        m = QLMachine()
+        cart = self._valid_cart()
+        m.attach_mdv(cart)
+        self.assertIs(m.zx8302.mdv.cart, cart)
+        # ROM select sequence: md_slavn clocks 1 into the chain
+        # [C: md/sedes.asm]
+        m.zx8302.write_reg(0x20, 0x03)
+        m.zx8302.write_reg(0x20, 0x01)
+        self.assertEqual(m.zx8302.mdv.motor, 1)
+        # Drive streams tape-order bytes through the MDV data register
+        # [C: inc/pc pc.mdvs]
+        for i in range(10):                       # 10-byte header preamble
+            self.assertEqual(m.zx8302.read_reg(0x22), 0x00)
+        self.assertEqual(m.zx8302.read_reg(0x22), 0xFF)   # header sync lo
+        self.assertEqual(m.zx8302.read_reg(0x22), 0xFF)   # header sync hi
+        self.assertEqual(m.zx8302.read_reg(0x22), 0xFF)   # header flag
+        # tape position 0 holds sector (255-0)%255 = 0
+        self.assertEqual(m.zx8302.read_reg(0x22), 0x00)   # sector number
+        self.assertEqual(m.zx8302.read_reg(0x22), ord('t'))  # name 'testmdv'
+
+    def test_detach_mdv(self):
+        m = QLMachine()
+        m.attach_mdv(self._valid_cart())
+        m.detach_mdv()
+        self.assertIsNone(m.zx8302.mdv.cart)
+
+    def test_attach_rejects_wrong_size(self):
+        m = QLMachine()
+        with self.assertRaises(ValueError):
+            m.attach_mdv(b'\x00' * 1000)
+
+    @unittest.skipUnless(
+        os.environ.get('QL_MDV_DUMP') and
+        os.path.exists(os.environ['QL_MDV_DUMP']),
+        'set QL_MDV_DUMP=<path to a real .mdv dump>')
+    def test_real_dump_loads(self):
+        """Opt-in: load a real archive dump (e.g. ABA245.mdv, 174,930
+        bytes, medium ABA_2.45) through the machine attach path."""
+        with open(os.environ['QL_MDV_DUMP'], 'rb') as f:
+            data = f.read()
+        m = QLMachine()
+        m.attach_mdv(data)
+        cart = m.zx8302.mdv.cart
+        self.assertEqual(len(cart.data), IMAGE_BYTES)
+        self.assertNotEqual(cart.medium_name(0), '')
+        ok = sum(1 for n in range(SECTORS) if cart.data_ck_ok(n))
+        # Real FS-tool dumps: ~215/255 valid, the rest carry the
+        # FS-tool caveat [S: docs/ql/mdv-format.md]
+        self.assertGreater(ok, 100)
+        # Sector numbers are scattered: many distinct values in tape order
+        nums = {cart.sector_number(n) for n in range(SECTORS)}
+        self.assertGreater(len(nums), 100)
+        # The scattered lookup finds a known sector
+        self.assertIsNotNone(cart.sector_at(0))
 
     def test_no_motor_idle(self):
         cart = MicrodriveCartridge()

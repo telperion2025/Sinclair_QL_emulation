@@ -33,10 +33,8 @@ def main(argv=None):
     m = QLMachine()
     m.load_rom(data)
     if args.mdv:
-        from ql.sys.mdv import MicrodriveCartridge, Microdrive
         with open(args.mdv, 'rb') as f:
-            cart = MicrodriveCartridge(f.read())
-        m.zx8302.mdv = Microdrive(cart)
+            m.attach_mdv(f.read())
     m.boot()
     m.run(args.frames)
     if args.ppm:
