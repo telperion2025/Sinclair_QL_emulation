@@ -380,6 +380,23 @@ class TestException(unittest.TestCase):
 
 class TestMisc(unittest.TestCase):
 
+    def test_bitop_immediate_bit_number_is_low_byte(self):
+        # Core bug 17 regression: the immediate bit number lives in the
+        # LOW byte of the extension word [C: Minerva ROM $452C encodes
+        # "bclr #pc..sclk,d2" as 0882 0001 and expects bit 1 cleared].
+        cpu, _ = make_cpu([0x0882, 0x0001])    # bclr #1,d2
+        cpu.d[2] = 0x03
+        cpu.step()
+        self.assertEqual(cpu.d[2] & 0xFFFFFFFF, 0x01)
+        cpu, _ = make_cpu([0x0842, 0x0002])    # bchg #2,d2
+        cpu.d[2] = 0x03
+        cpu.step()
+        self.assertEqual(cpu.d[2] & 0xFFFFFFFF, 0x07)
+        cpu, _ = make_cpu([0x0802, 0x0005])    # btst #5,d2
+        cpu.d[2] = 0x20
+        cpu.step()
+        self.assertEqual(cpu.sr & 0x04, 0)      # bit set: Z clear
+
     def test_swap_ext(self):
         cpu, _ = make_cpu([0x4840])           # swap d0
         cpu.d[0] = 0x12345678
@@ -665,19 +682,19 @@ class TestMisc(unittest.TestCase):
         self.assertEqual(cpu.d[0], 0xC0000000)
 
     def test_bitops(self):
-        cpu, _ = make_cpu([0x0800, 0x0400, 0x0000])  # btst #4,d0
+        cpu, _ = make_cpu([0x0800, 0x0004, 0x0000])  # btst #4,d0
         cpu.d[0] = 0x10
         cpu.step()
         self.assertEqual(cpu.z, 0)
-        cpu, _ = make_cpu([0x0840, 0x0400, 0x0000])  # bchg #4,d0
+        cpu, _ = make_cpu([0x0840, 0x0004, 0x0000])  # bchg #4,d0
         cpu.d[0] = 0x10
         cpu.step()
         self.assertEqual(cpu.d[0], 0)
-        cpu, _ = make_cpu([0x0880, 0x0400, 0x0000])  # bclr #4,d0
+        cpu, _ = make_cpu([0x0880, 0x0004, 0x0000])  # bclr #4,d0
         cpu.d[0] = 0x10
         cpu.step()
         self.assertEqual(cpu.d[0], 0)
-        cpu, _ = make_cpu([0x08C0, 0x0400, 0x0000])  # bset #4,d0
+        cpu, _ = make_cpu([0x08C0, 0x0004, 0x0000])  # bset #4,d0
         cpu.d[0] = 0
         cpu.step()
         self.assertEqual(cpu.d[0], 0x10)

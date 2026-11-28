@@ -3,8 +3,9 @@
 QL microdrive cartridges hold 255 sectors of 737 bytes (686 user + overhead)
 per track; each cartridge has two tracks. This module models a sector-level
 image (.mdv file = raw chain of sectors) and a functional drive that the
-ZX8302 reads through 0x18022/0x18023. GAP/preamble bit-level behaviour is
-[TBD] pending the conformance ROM tests; see docs/ql/mdv-format.md.
+ZX8302 reads through 0x18022/0x18023. The drive runs while selected via the
+pc_mctrl select chain [C: Minerva md/sedes.asm]. GAP/preamble bit-level
+behaviour is [TBD] pending the conformance ROM tests; see docs/ql/mdv-format.md.
 """
 
 SECTORS_PER_TRACK = 255        # [S] verify against format docs
@@ -47,16 +48,37 @@ class Microdrive:
     def __init__(self, cart=None, name='mdv1_'):
         self.cart = cart
         self.name = name
-        self.motor = 0
-        self.gap = 0
+        self.motor = 0                  # 1 when this drive is selected
+        self.chain = 0x00               # drive-select shift chain [C]
+        self._last_sclk = 0
+        self.erase = 0
+        self.write = 0
         self.track = 1
         self.sector = 0
         self.byte_pos = 0
 
     def control(self, val):
-        """0x18020 write. Bit layout is [S]: b6/b7 = motor, gap seek etc."""
-        self.motor = 1 if (val & 0xC0) else 0
-        self.gap = 1 if (val & 0x10) else 0     # GAP level sense [S]
+        """0x18020 write (pc_mctrl) [C: Minerva inc/pc + md/sedes.asm].
+
+        Bit layout [C inc/pc]: b3 erase, b2 write, b1 select clock
+        (pc..sclk, clocks on the high->low transition), b0 select bit
+        (pc..sel). Drives are daisy-chained: the ROM clocks the select
+        bit along the chain, one position per clock, and a drive's
+        MOTOR RUNS WHILE IT IS SELECTED [C md/sedes.asm + md/slave.asm:
+        md_slavn selects the drive, md_desel's eight zero clocks turn
+        everything off]. Bits 7-4 are unused by the select logic
+        [C inc/pc pc_mctrl].
+        """
+        sclk = (val >> 1) & 1
+        sel = val & 1
+        if self._last_sclk and not sclk:
+            # falling edge: shift the current select bit into the chain;
+            # bit 0 of the chain is drive 1 (the first clocked position).
+            self.chain = ((self.chain << 1) & 0xFF) | sel
+        self._last_sclk = sclk
+        self.erase = 1 if (val & 0x08) else 0
+        self.write = 1 if (val & 0x04) else 0
+        self.motor = self.chain & 1     # drive 1 selected -> running
 
     def read_track(self, track):
         """Next byte from the current sector's byte stream.

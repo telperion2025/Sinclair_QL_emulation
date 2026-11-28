@@ -12,7 +12,10 @@ Bit-granular 2-wire link protocol, per Minerva m/inc/ipcmd + m/ip/int.asm
   * Command grammar (4-bit command nibble, then params/answers):
       0  reset IPC software
       1  status      -> answer byte (bit0 keyboard pending, bit1 sound,
-                        bit3 key held, bit4/5 serial 1/2, bit6 write protect)
+                        bit3 key held, bit4/5 serial 1/2, bit6 latched
+                        high at IPC init)
+      2-5 serial port open/close  -> no answer
+      6-7 serial receive          -> answer byte 0x00 (no data queued)
       8  read keyboard -> nibble (msb: last keydef still held, bits 2-0:
                         count) then per keydef: nibble 3210 = lsca
                         (lost, shift, ctrl, alt) + byte = key number
@@ -20,14 +23,18 @@ Bit-granular 2-wire link protocol, per Minerva m/inc/ipcmd + m/ip/int.asm
       9  keyrow      -> 4-bit param (row), answer byte of keys held
       10 sound on    -> 64 parameter bits
       11 sound off
+      12 IPCSET      -> 4-bit parameter, no answer
       13 baud        -> 4-bit param
+      14 random      -> 16-bit random answer
       15 test        -> 8-bit param, answers the same byte back
 
 Keyboard key numbers follow the Minerva keytab (m/tb/kbd.asm): the ROM
 encodes (key number, shift/ctrl/alt) into QDOS key codes itself, so this
 model only supplies raw matrix positions. KEYROW is the physical matrix
-from that table; the first line (row 7... line 1 of keytab) carries
-SHIFT/CTRL/ALT at bits 0-2 [C].
+from that table: keytab's dc.b lines are listed top-down with comments
+"1 2 4 8 16 32 64 128" per line, so key number N = (7-line)*8+bit;
+row 0 (keytab line 7) carries SHIFT/CTRL/ALT at key numbers 0-2 and
+row 7 (line 0) carries F4/F1/5/F2/F3/F5/4/7 [C].
 
 Timing: bits are instantaneous (no bit-clock delays) [S]; the ROM polls
 the keyboard once per frame interrupt, so key delivery is frame-granular.
@@ -35,16 +42,16 @@ the keyboard once per frame interrupt, so key delivery is frame-granular.
 
 # Physical matrix from Minerva keytab [C]. KEYROW[row] = 8 names, bit order
 # 0..7 = key number bits 2..0 within the row selected by key number bits
-# 5-3. Row 0 is keytab's last line; row 7 its first.
+# 5-3. Row 0 is keytab line 7 (key numbers 0-7); row 7 its line 0.
 KEYROW = [
-    ['F4', 'F1', '5', 'F2', 'F3', 'F5', '4', '7'],            # keytab line 8
-    ['ENTER', 'LEFT', 'DOWN', 'ESC', 'RIGHT', 'BACKSLASH', 'SPACE', 'UP'],
-    [']', 'Z', 'DOT', 'C', 'B', 'GRAVE', 'M', 'QUOTE'],
-    ['[', 'CAPS', 'K', 'S', 'F', 'EQUAL', 'G', 'SEMICOLON'],
-    ['L', '3', 'H', '1', 'A', 'P', 'D', 'J'],
-    ['9', 'W', 'I', 'TAB', 'R', 'MINUS', 'Y', 'O'],
-    ['8', '2', '6', 'Q', 'E', '0', 'T', 'U'],
     ['SHIFT', 'CTRL', 'ALT', 'X', 'V', 'SLASH', 'N', 'COMMA'],
+    ['8', '2', '6', 'Q', 'E', '0', 'T', 'U'],
+    ['9', 'W', 'I', 'TAB', 'R', 'MINUS', 'Y', 'O'],
+    ['L', '3', 'H', '1', 'A', 'P', 'D', 'J'],
+    ['[', 'CAPS', 'K', 'S', 'F', 'EQUAL', 'G', 'SEMICOLON'],
+    [']', 'Z', 'DOT', 'C', 'B', 'GRAVE', 'M', 'QUOTE'],
+    ['ENTER', 'LEFT', 'DOWN', 'ESC', 'RIGHT', 'BACKSLASH', 'SPACE', 'UP'],
+    ['F4', 'F1', '5', 'F2', 'F3', 'F5', '4', '7'],
 ]
 
 # name -> (row, bit) i.e. key number = row*8 + bit [C]
@@ -57,14 +64,27 @@ MODIFIERS = ('SHIFT', 'CTRL', 'ALT')
 # IPC command nibbles [C: Minerva m/inc/ipcmd]
 CMD_RESET = 0
 CMD_STATUS = 1
+CMD_SER1_OPEN = 2
+CMD_SER1_CLOSE = 3
+CMD_SER2_OPEN = 4
+CMD_SER2_CLOSE = 5
+CMD_SER1_RECV = 6
+CMD_SER2_RECV = 7
 CMD_RDKB = 8
 CMD_KBDR = 9
 CMD_SOUND_ON = 10
 CMD_SOUND_OFF = 11
+CMD_IPCSET = 12
 CMD_BAUD = 13
+CMD_RANDOM = 14
 CMD_TEST = 15
 
 MAX_KEYDEFS = 7                       # keydef buffer depth [C: count is 3 bits]
+
+# 16-bit LCG for the random command (the real 8049 uses its timer/
+# ripple-counter; any changing value satisfies the ROM's use) [S]
+_LCG_MULT = 0x43FD
+_LCG_INC = 0x3039
 
 
 class IPC8049:
@@ -92,10 +112,20 @@ class IPC8049:
         self.sound_on = False
         # serial / misc
         self.baud_code = 0
+        self._rand = 0x2545            # 8049 random seed [S]
+        self._rand_initialized = False
 
     # ---------------------------------------------------- link protocol
     def link_write(self, val):
-        """Write to $18003: one data bit (bit 1 of the container)."""
+        """Write to $18003: one data bit (bit 1 of the container).
+
+        A write with bit 0 SET is NOT a data bit: the pattern is
+        %000011x0, and the 8049 waits for COMDATA (bit 1) to go LOW
+        before clocking a bit in, so writes like the boot-time $01
+        init are ignored by the link receiver [C: 8049 code at $043/
+        $74F; MAME ipc_command_w]."""
+        if val & 1:
+            return
         bit = (val >> 1) & 1
         self.busy = 2
         if self._state == 'answer' and self._answer:
@@ -136,6 +166,11 @@ class IPC8049:
             self._state = 'cmd'
         elif nib == CMD_STATUS:
             self._push_answer(self.status_byte(), 8)
+        elif nib in (CMD_SER1_OPEN, CMD_SER1_CLOSE,
+                     CMD_SER2_OPEN, CMD_SER2_CLOSE):
+            self._state = 'cmd'              # serial open/close: no answer
+        elif nib in (CMD_SER1_RECV, CMD_SER2_RECV):
+            self._push_answer(0x00, 8)       # no data queued: count 0 [S]
         elif nib == CMD_RDKB:
             self._push_keyboard_answer()
         elif nib == CMD_KBDR:
@@ -149,10 +184,22 @@ class IPC8049:
         elif nib == CMD_SOUND_OFF:
             self.sound_on = False
             self._state = 'cmd'
+        elif nib == CMD_IPCSET:
+            self._state = 'param'
+            self._param_need = 4
+            self._param_kind = 'ipcset'
         elif nib == CMD_BAUD:
             self._state = 'param'
             self._param_need = 4
             self._param_kind = 'baud'
+        elif nib == CMD_RANDOM:
+            # first use latches the seed, then a 16-bit LCG answer [S]
+            if not self._rand_initialized:
+                self._rand = 0x2545
+                self._rand_initialized = True
+            else:
+                self._rand = (self._rand * _LCG_MULT + _LCG_INC) & 0xFFFF
+            self._push_answer(self._rand, 16)
         elif nib == CMD_TEST:
             self._state = 'param'
             self._param_need = 8
@@ -171,6 +218,8 @@ class IPC8049:
         elif kind == 'sound':
             self.sound_on = True             # durations not modelled [S]
             self._state = 'cmd'
+        elif kind == 'ipcset':
+            self._state = 'cmd'              # 4-bit IPCSET param: no answer
         elif kind == 'baud':
             self.baud_code = val & 7
             self._state = 'cmd'
@@ -191,7 +240,8 @@ class IPC8049:
             b |= 0x02                       # ipc..so
         if self.any_key_held():
             b |= 0x08                       # key held
-        # bit4/5 serial pending, bit6 write protect: 0 (no serial model)
+        # bit4/5 serial pending: 0 (no serial data model)
+        b |= 0x40                           # P2.6 latched HIGH at IPC init
         return b
 
     def _push_keyboard_answer(self):

@@ -32,6 +32,12 @@ class QLMachine:
         self.ipc = IPC8049(self.zx8302)
         self.zx8302.ipc = self.ipc
         self.zx8302.on_vdctrl = self.zx8301.write_ctrl
+        # A Microdrive drive is always present, with no cartridge
+        # inserted [S: the real machine's drive electronics and gap
+        # detector exist without a medium; mdv1_ opens must fail with
+        # 'not found' rather than hang the 0x18020 select chain].
+        from ql.sys.mdv import Microdrive
+        self.zx8302.mdv = Microdrive(None)
         self.keyboard = Keyboard(self.ipc)
         self.contention = contention
         self.frames = 0

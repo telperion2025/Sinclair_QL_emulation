@@ -585,7 +585,10 @@ class CPU:
         self._bitop(size, self.d[dn], ea, kind)
 
     def _op_bitimm(self, op, kind):
-        num = (self.fetch16() >> 8) & 0xFF
+        # Bit number is in the LOW byte of the extension word
+        # (bits 15-8 zero) [C: Minerva ROM $452C "bclr #pc..sclk,d2"
+        # encodes 0882 0001 and expects bit 1 cleared; PRM BTST et al].
+        num = self.fetch16() & 0xFF
         m = (op >> 3) & 7
         size = LONG if m == 0 else BYTE
         ea = self.ea_resolve(size, m, op & 7)

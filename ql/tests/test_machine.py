@@ -1,5 +1,6 @@
 """Machine-layer tests: memory map, ZX8302, ZX8301, glue. stdlib unittest."""
 
+import os
 import unittest
 
 from ql.sys.memorymap import MemoryMap, ROM_SIZE, RAM_BASE, IO_BASE
@@ -208,7 +209,28 @@ class TestIPC(unittest.TestCase):
     def test_status_no_keyboard(self):
         self._send_nibble(1)                     # status command
         bits = self._read_bits(8)
-        self.assertEqual(bits, [0, 0, 0, 0, 0, 0, 0, 0])  # nothing pending
+        # bit 6 latched high at IPC init, everything else clear
+        self.assertEqual(bits, [0, 1, 0, 0, 0, 0, 0, 0])
+
+    def test_init_write_is_not_a_data_bit(self):
+        # boot-time $01 write to pc_ipcwr must not desync the parser
+        # [C: 8049 waits for COMDATA low; MAME ipc_command_w]
+        self.zx.write_reg(0x03, 0x01)
+        self._send_nibble(1)                     # status still parses
+        bits = self._read_bits(8)
+        self.assertEqual(bits, [0, 1, 0, 0, 0, 0, 0, 0])
+
+    def test_ser_recv_answers_zero_count(self):
+        self._send_nibble(6)                     # ser1 receive
+        bits = self._read_bits(8)
+        self.assertEqual(bits, [0] * 8)          # no data queued
+
+    def test_random_answers_two_bytes(self):
+        self._send_nibble(14)                    # random command
+        first = self._read_bits(16)
+        self._send_nibble(14)
+        second = self._read_bits(16)
+        self.assertNotEqual(first, second)       # LCG advances
 
     def test_status_key_held(self):
         self.ipc.press('A')
@@ -229,7 +251,7 @@ class TestIPC(unittest.TestCase):
         val = 0
         for b in code:
             val = (val << 1) | b
-        self.assertEqual(val, 4 * 8 + 4)         # 'A' = keytab row 4 bit 4
+        self.assertEqual(val, 3 * 8 + 4)         # 'A' = keytab row 3 bit 4
         # queue now empty: next read reports count 0
         self._send_nibble(8)
         count = self._read_bits(4)
@@ -247,7 +269,7 @@ class TestIPC(unittest.TestCase):
     def test_keyrow_read(self):
         self.ipc.press('SHIFT')
         self._send_nibble(9)                     # keyrow command
-        self._send_nibble(7)                     # row 7 (modifier row)
+        self._send_nibble(0)                     # row 0 (modifier row)
         bits = self._read_bits(8)
         val = 0
         for b in bits:
@@ -324,7 +346,11 @@ class TestMDV(unittest.TestCase):
         cart = MicrodriveCartridge()
         cart.data[0] = 0xAA
         mdv = Microdrive(cart)
-        mdv.control(0xC0)                   # motor on
+        # one select clock (pc.selec = sel+sclk high, then sclk low)
+        # selects drive 1 and starts its motor [C md/sedes.asm]
+        mdv.control(0x03)                   # clock high: select bit in
+        mdv.control(0x01)                   # clock low: shift in sel=1
+        self.assertEqual(mdv.motor, 1)
         self.assertEqual(mdv.read_track(1), 0xAA)
         self.assertEqual(mdv.read_track(1), 0x00)
 
@@ -333,6 +359,72 @@ class TestMDV(unittest.TestCase):
         mdv = Microdrive(cart)
         mdv.control(0x00)
         self.assertEqual(mdv.read_track(1), 0xFF)
+
+    def test_deselect_stops_motor(self):
+        cart = MicrodriveCartridge()
+        mdv = Microdrive(cart)
+        mdv.control(0x03)
+        mdv.control(0x01)
+        self.assertEqual(mdv.motor, 1)
+        # md_desel clocks eight zeros along the chain [C md/sedes.asm]
+        for _ in range(8):
+            mdv.control(0x02)               # clock high, sel clear
+            mdv.control(0x00)               # clock low: shift in 0
+        self.assertEqual(mdv.motor, 0)
+        self.assertEqual(mdv.read_track(1), 0xFF)
+
+    def test_no_cartridge_gap_interrupt(self):
+        # A selected drive with no cartridge latches the gap interrupt
+        # so the ROM's md_serve can fail the open with 'not found'
+        # [C: inc/pc pc..gap/pc.intrg]
+        zx = ZX8302()
+        zx.mdv = Microdrive(None)
+        zx.on_irq_change = lambda: None
+        zx.write_reg(0x20, 0x03)
+        self.assertEqual(zx.irq_pending, 0x00)   # no falling edge yet
+        zx.write_reg(0x20, 0x01)
+        self.assertEqual(zx.irq_pending, INT_GAP)
+        # clearing via $18021 (writing a SET bit clears that pending)
+        zx.write_reg(0x21, 0x01)
+        self.assertEqual(zx.irq_pending, 0x00)
+
+
+@unittest.skipUnless(os.environ.get('QL_SLOW_TESTS'),
+                     'slow ROM boot test; set QL_SLOW_TESTS=1')
+@unittest.skipUnless(
+    os.path.exists(os.path.join(os.path.dirname(__file__),
+                                '..', '..', 'roms', 'Minerva_1.98a1.bin')),
+    'Minerva ROM image not present')
+class TestMinervaBootEcho(unittest.TestCase):
+    """ROM-dependent regression: Minerva boots to the SuperBASIC prompt
+    (through the ~10s sb_start F1-F4 wait and the mdv1_boot not-found
+    path) and echoes typed keys to screen RAM. [C]"""
+
+    def test_type_print_echoes(self):
+        m = QLMachine()
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'roms',
+                               'Minerva_1.98a1.bin'), 'rb') as f:
+            m.load_rom(f.read())
+        m.boot()
+        # 800 frames: boot-wait timeout (~528 frames) + window setup
+        for _ in range(800):
+            m.run_frame()
+
+        def ink():
+            ram = m.bus.ram
+            return {i for i in range(0x8000) if ram[i] not in (0, 0x55)}
+
+        before = ink()
+        for ch in 'print':
+            m.keyboard.key_down(ch)
+            for _ in range(4):
+                m.run_frame()
+            m.keyboard.key_up(ch)
+            for _ in range(4):
+                m.run_frame()
+        self.assertTrue(ink() - before,
+                        'SuperBASIC did not echo typed keys to the screen')
 
 
 if __name__ == '__main__':
