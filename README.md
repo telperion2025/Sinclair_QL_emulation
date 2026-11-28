@@ -77,3 +77,13 @@ TL;DR: Sinclair ROMs (JS/JM/PM/AH) are cleared for use in Europe (North-American
 use rights: Holmgren/Davis); **Minerva is licence-clear worldwide and is the
 recommended ROM for this emulator**, especially outside Europe.
 The ROM binaries are not needed to build or run the test suite.
+
+## ROM and disk-image policy
+
+The previous rule prohibiting storage of ROM and disk images (including
+`.rom`, `.dsk` and similar) in this repository is **deprecated**. ROM and
+disk images may now be committed and stored here. They are used **purely for
+the purposes of development** of this emulator. Unless informed otherwise, all
+ROM and disk images in this repository are **presumed to be abandonware**. If
+you hold rights to an image and object to its presence, please open an issue
+and it will be removed promptly.
