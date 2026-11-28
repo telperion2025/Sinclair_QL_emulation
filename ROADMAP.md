@@ -8,17 +8,27 @@
       MDV sector model, headless front-end, tracer, mdvtool
 - [x] 70 tests green (CPU + machine layers)
 
-## M-B — ROM boot conformance (BLOCKED: needs user-supplied ROM)
-- [ ] User places `roms/ql_jm.rom` (see `roms/ROM_README.md`); supply
-      its MD5 so `KNOWN_ROMS` can pin it
-- [ ] Boot reaches the F1/F2 "Q" prompt; Screenshot matches a real QL
-- [ ] Fix whatever the boot actually exercises (RTC set path, IPC bit
-      protocol, exact keyboard codes — all marked TBD today)
+## M-B — ROM boot conformance (Phase A COMPLETE 2026-11-28)
+- [x] Working ROM: Minerva 1.98a1 (user-supplied, md5 verified
+      42b8fbd18b0efe5b6c6072929887b053, per `roms/ROM_README.md`);
+      the original JS `roms/ql_jm.rom` is still unpinned [TBD]
+- [x] Boot reaches the SuperBASIC prompt (34 boot frames + 528-frame
+      F1-F4 wait + MDV not-found path), screen RAM echoes typed keys
+- [x] ROM conformance regression suite: 7 opt-in slow tests
+      (`QL_SLOW_TESTS=1`), all green: typed-key echo, ENTER executes a
+      line, SHIFT typing, Ctrl+C queue-switch, CTRL+SPACE break event,
+      EDIT recalls a program line (console capture via font reads),
+      BEEP drives the IPC speaker (kiso/inso). Fast suite: 160 tests.
+- Phase A acceptance run 2026-11-28: 160 fast + 7/7 slow green
+      (checked out from HEAD, ~474 s of ROM boots).
 
 ## M-C — Interactive
 - [ ] pygame front-end display/keyboard loop (code exists, untested
       interactively)
-- [ ] IPC speaker / buzzer audio [TBD]
+- [x] IPC speaker: functional model verified at ROM level (SuperBASIC
+      BEEP sends kiso_cmd/inso_cmd over the 2-wire link, status
+      reports ipc..so) [C]; audible waveform generation [TBD]
+- Headless `QLMachine.type_line` delivered (milestone 33).
 
 ## M-D — Storage
 - [ ] Confirm sector layout; QDOS reads a real .mdv dump
