@@ -1,8 +1,24 @@
-# ROM file: roms/ql_jm.rom (NOT in git)
+# ROM files
 
-The Sinclair QL boots from a 16KB QDOS ROM. The ROM is copyrighted
-software and is **never committed to this repository**. The loader
-refuses to run without it.
+The Sinclair QL boots from a 16KB QDOS ROM. Sinclair ROMs are
+copyrighted software; per the [ROM and disk-image policy](../README.md#rom-and-disk-image-policy)
+images may be committed for development (the Sinclair images live in
+`resources/`), and the loader also accepts a user-supplied
+`roms/ql_jm.rom` (see below).
+
+**Exception: Minerva 1.98a1 is bundled at `roms/Minerva_1.98a1.bin`.**
+Minerva 1.98+ is freeware, open-sourced by Laurence Reeves under the
+GNU GPL (maintained by Marcel Kilgus as 1.98a1), and explicitly cleared
+for free distribution and use in emulators worldwide, including North
+America [C: sinclairql.net/djw/qlrom; github.com/MarcelKilgus/Minerva
+LICENSE = GPL]. Provenance of the bundled binary:
+
+- Source: https://github.com/MarcelKilgus/Minerva (GPL v2 or later)
+- Binary: https://github.com/SinclairQL/sQLux `roms/Minerva_1.98a1.bin`
+  (git blob sha `b1d40c542c8addc805c18604ab45d3dd912467d6`)
+- Size 0xC000 (48KB), md5 `42b8fbd18b0efe5b6c6072929887b053`, pinned in
+  `ql/sys/rom.py` KNOWN_ROMS and enforced by the slow test suite
+  (`QL_SLOW_TESTS=1`).
 
 ## Where to get a ROM [C]
 
@@ -44,7 +60,7 @@ python3 -m ql.frontends.headless --rom roms/ql_jm.rom --frames 100 --ppm boot.pp
 
 - JM ROM: `________________` (expected md5)
 - JS ROM: `________________` (expected md5)
-- Minerva 1.98: `________________` (expected md5)
+- Minerva 1.98a1: `42b8fbd18b0efe5b6c6072929887b053` (bundled above)
 
 Once supplied, they get pinned in `KNOWN_ROMS` and enforced on load.
 

@@ -1,9 +1,11 @@
 """Machine-layer tests: memory map, ZX8302, ZX8301, glue. stdlib unittest."""
 
+import hashlib
 import os
 import unittest
 
 from ql.sys.memorymap import MemoryMap, ROM_SIZE, RAM_BASE, IO_BASE
+from ql.sys.rom import KNOWN_ROMS
 from ql.chips.zx8302 import (ZX8302, INT_FRAME, INT_TRANSMIT, INT_GAP,
                              MASK_TRANSMIT, MASK_GAP)
 from ql.chips.zx8301 import ZX8301, ROW_BYTES, MODE4_W, MODE4_H
@@ -16,6 +18,20 @@ from ql.sys.mdv import (MicrodriveCartridge, Microdrive, SECTOR_BYTES,
                         PAIR_CYCLES, PAIRS_PER_SECTOR, ST_MAP, ST_FREE)
 from ql.sys.qlbus import QLMachine, CYCLES_PER_FRAME
 from ql.m68k.core import CPU
+
+MINERVA_ROM_PATH = os.path.join(os.path.dirname(__file__),
+                                '..', '..', 'roms', 'Minerva_1.98a1.bin')
+
+
+def load_minerva_rom():
+    """Bundled GPL ROM (roms/Minerva_1.98a1.bin), md5-pinned against
+    KNOWN_ROMS so a corrupted checkout fails loudly."""
+    with open(MINERVA_ROM_PATH, 'rb') as f:
+        data = f.read()
+    md5 = hashlib.md5(data).hexdigest()
+    assert md5 == KNOWN_ROMS['Minerva 1.98a1'], \
+        'bundled Minerva ROM md5 mismatch: %s' % md5
+    return data
 
 
 class TestMemoryMap(unittest.TestCase):
@@ -785,10 +801,8 @@ class TestMDVLoad(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('QL_SLOW_TESTS'),
                      'slow ROM boot test; set QL_SLOW_TESTS=1')
-@unittest.skipUnless(
-    os.path.exists(os.path.join(os.path.dirname(__file__),
-                                '..', '..', 'roms', 'Minerva_1.98a1.bin')),
-    'Minerva ROM image not present')
+@unittest.skipUnless(os.path.exists(MINERVA_ROM_PATH),
+                     'Minerva ROM image not present')
 class TestMinervaBootEcho(unittest.TestCase):
     """ROM-dependent regression: Minerva boots to the SuperBASIC prompt
     (through the ~10s sb_start F1-F4 wait and the mdv1_boot not-found
@@ -796,10 +810,7 @@ class TestMinervaBootEcho(unittest.TestCase):
 
     def test_type_print_echoes(self):
         m = QLMachine()
-        with open(os.path.join(os.path.dirname(__file__),
-                               '..', '..', 'roms',
-                               'Minerva_1.98a1.bin'), 'rb') as f:
-            m.load_rom(f.read())
+        m.load_rom(load_minerva_rom())
         m.boot()
         # 800 frames: boot-wait timeout (~528 frames) + window setup
         for _ in range(800):
@@ -828,10 +839,7 @@ class TestMinervaBootEcho(unittest.TestCase):
         job 0's jb_stat ($3F414, suspended in IO.EDLIN) -> SuperBASIC
         runs and redraws the prompt on a new screen row. [C]"""
         m = QLMachine()
-        with open(os.path.join(os.path.dirname(__file__),
-                               '..', '..', 'roms',
-                               'Minerva_1.98a1.bin'), 'rb') as f:
-            m.load_rom(f.read())
+        m.load_rom(load_minerva_rom())
         m.boot()
         for _ in range(800):
             m.run_frame()
@@ -887,10 +895,7 @@ class TestMinervaBootEcho(unittest.TestCase):
         QDOS keyboard queue at $2808B carries the same bytes)."""
         m = QLMachine()
         m.zx8302.set_rtc_from_host = lambda: None   # deterministic boot
-        with open(os.path.join(os.path.dirname(__file__),
-                               '..', '..', 'roms',
-                               'Minerva_1.98a1.bin'), 'rb') as f:
-            m.load_rom(f.read())
+        m.load_rom(load_minerva_rom())
         m.boot()
         for _ in range(800):
             m.run_frame()
@@ -934,10 +939,7 @@ class TestMinervaBootEcho(unittest.TestCase):
         """RTC-pinned boot to the SuperBASIC prompt (deterministic)."""
         m = QLMachine()
         m.zx8302.set_rtc_from_host = lambda: None
-        with open(os.path.join(os.path.dirname(__file__),
-                               '..', '..', 'roms',
-                               'Minerva_1.98a1.bin'), 'rb') as f:
-            m.load_rom(f.read())
+        m.load_rom(load_minerva_rom())
         m.boot()
         for _ in range(800):
             m.run_frame()
@@ -1102,10 +1104,8 @@ class TestMinervaBootEcho(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('QL_SLOW_TESTS'),
                      'slow ROM boot test; set QL_SLOW_TESTS=1')
-@unittest.skipUnless(
-    os.path.exists(os.path.join(os.path.dirname(__file__),
-                                '..', '..', 'roms', 'Minerva_1.98a1.bin')),
-    'Minerva ROM image not present')
+@unittest.skipUnless(os.path.exists(MINERVA_ROM_PATH),
+                     'Minerva ROM image not present')
 class TestMinervaMDVRead(unittest.TestCase):
     """Milestone 37: QDOS reads a file from MDV1 through the real
     bitstream path. The byte-pair tape model [C: MAME microdrv/zx8302,
@@ -1122,10 +1122,7 @@ class TestMinervaMDVRead(unittest.TestCase):
         from ql.sys.mdv import build_qdos_image
         m = QLMachine()
         m.zx8302.set_rtc_from_host = lambda: None
-        with open(os.path.join(os.path.dirname(__file__),
-                               '..', '..', 'roms',
-                               'Minerva_1.98a1.bin'), 'rb') as f:
-            m.load_rom(f.read())
+        m.load_rom(load_minerva_rom())
         # A valid 12-sector QDOS medium with one file 'prog' (NOT
         # 'boot', so sb_start's mdv1_boot open fails not-found and the
         # machine still reaches the SuperBASIC prompt)
@@ -1185,10 +1182,7 @@ class TestMinervaMDVRead(unittest.TestCase):
         from ql.sys.mdv import build_qdos_image
         m = QLMachine()
         m.zx8302.set_rtc_from_host = lambda: None
-        with open(os.path.join(os.path.dirname(__file__),
-                               '..', '..', 'roms',
-                               'Minerva_1.98a1.bin'), 'rb') as f:
-            m.load_rom(f.read())
+        m.load_rom(load_minerva_rom())
         m.attach_mdv(build_qdos_image(
             name='bootmdv',
             files=[('boot', b'print "mdv boot ok"\n' + b'\x00' * 8)],
