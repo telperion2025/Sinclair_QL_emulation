@@ -654,6 +654,96 @@ class TestMinervaBootEcho(unittest.TestCase):
         self.assertEqual(m.bus.read8(addr_p), 0x50)
         self.assertEqual(m.bus.read8(addr_p + 1), 0x70)
 
+    def _booted_prompt_machine(self):
+        """RTC-pinned boot to the SuperBASIC prompt (deterministic)."""
+        m = QLMachine()
+        m.zx8302.set_rtc_from_host = lambda: None
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'roms',
+                               'Minerva_1.98a1.bin'), 'rb') as f:
+            m.load_rom(f.read())
+        m.boot()
+        for _ in range(800):
+            m.run_frame()
+        return m
+
+    @staticmethod
+    def _tap(m, *keys):
+        """Press all keys, 4 frames, release, 4 frames, settle 2."""
+        for k in keys:
+            m.keyboard.key_down(k)
+        for _ in range(4):
+            m.run_frame()
+        for k in reversed(keys):
+            m.keyboard.key_up(k)
+        for _ in range(4):
+            m.run_frame()
+        for _ in range(2):
+            m.run_frame()
+
+    def test_ctrl_c_is_console_queue_switch(self):
+        """Milestone 31: Ctrl+C is NOT a break key on the QL. Minerva
+        initialises sv_cqch=3 [C: Minerva ss/init.asm 'addq.b #3,
+        sv_cqch+1'], so kb_inch diverts char $03 to the console
+        queue-switch path (ctlc) and it never reaches the keyboard
+        queue; ordinary CTRL+letter codes do queue via kb_inch, which
+        also stores the char in sv_arbuf [C: Minerva ip/kbrd.asm
+        kb_inch]. At a single-window prompt the switch cycles back to
+        the same queue, so the only observables are sv_arbuf and the
+        keyboard ring."""
+        m = self._booted_prompt_machine()
+        # sv_cqch = $0003 at boot [C: ss/init.asm]
+        self.assertEqual(m.bus.read8(0x28092), 0x00)
+        self.assertEqual(m.bus.read8(0x28093), 0x03)
+
+        def arbuf():
+            return (m.bus.read8(0x2808A) << 8) | m.bus.read8(0x2808B)
+
+        def ring_first():
+            return m.bus.read8(0x28E78)
+
+        self.assertEqual(arbuf(), 0)
+        self._tap(m, 'CTRL', 'c')
+        self.assertEqual(arbuf(), 0, 'Ctrl+C leaked into sv_arbuf')
+        self.assertEqual(ring_first(), 0x00,
+                         'Ctrl+C was queued: it must be diverted by kb_inch')
+
+        # Contrast: CTRL+a is a normal control code, kb_inch queues it
+        self._tap(m, 'CTRL', 'a')
+        self.assertEqual(arbuf(), 0x0001,
+                         'CTRL+a did not reach kb_inch (sv_arbuf)')
+        self.assertEqual(ring_first(), 0x01,
+                         'CTRL+a control code not queued')
+
+    def test_ctrl_space_raises_break_event(self):
+        """Milestone 31: the QL break key is CTRL+SPACE, not Ctrl+C.
+        ip_kbrd's special path does 'bchg d1,sx_event' with d1-4=-4,
+        i.e. bit 4 of sx_event = "event 4 = break job 0" [C: Minerva
+        ip/kbrd.asm sptab comments + special path]. The scheduler
+        consumes and clears the event quickly, so we spy writes to
+        the sx_event byte (sv_chtop points at the sysvar extension;
+        sx_event is at +$32 [C: Minerva inc/sx])."""
+        m = self._booted_prompt_machine()
+        sx_base = (m.bus.read8(0x2807C) << 24) | (m.bus.read8(0x2807D) << 16) \
+            | (m.bus.read8(0x2807E) << 8) | m.bus.read8(0x2807F)
+        sx_event = sx_base + 0x32
+        self.assertTrue(0x28000 <= sx_event < 0x30000,
+                        'sx_event pointer looks wrong: %#x' % sx_event)
+
+        orig_write8 = m.bus.write8
+        vals = []
+        def spy(addr, val):
+            if addr == sx_event and val:
+                vals.append(val)
+            orig_write8(addr, val)
+        m.bus.write8 = spy
+        try:
+            self._tap(m, 'CTRL', 'SPACE')
+        finally:
+            m.bus.write8 = orig_write8
+        self.assertTrue(any(v & 0x10 for v in vals),
+                        'CTRL+SPACE never set sx_event bit 4 (break event)')
+
 
 if __name__ == '__main__':
     unittest.main()
