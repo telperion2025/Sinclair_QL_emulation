@@ -233,6 +233,39 @@ class TestIPC(unittest.TestCase):
         second = self._read_bits(16)
         self.assertNotEqual(first, second)       # LCG advances
 
+    def test_sound_on_collects_64_param_bits(self):
+        """Milestone 34: inso_cmd (10) initiates the sound process with
+        exactly 64 bits of parameters (pitch1, pitch2, interval, 16-bit
+        duration, step/wrap/random/fuzz nibbles) [C: Minerva
+        m/inc/ipcmd inso_cmd, bp/beep.asm]. The speaker state must not
+        change until ALL 64 bits have been clocked in."""
+        self.assertFalse(self.ipc.sound_on)
+        self._send_nibble(10)                    # inso_cmd
+        for i in range(63):                      # one bit short
+            self._send_bit(i & 1)
+        self.assertFalse(self.ipc.sound_on,
+                         'speaker on before all 64 parameter bits')
+        self._send_bit(0)                        # 64th bit
+        self.assertTrue(self.ipc.sound_on,
+                       '64 parameter bits did not start the sound')
+
+    def test_sound_status_and_kill(self):
+        """Status command reports ipc..so (bit 1) while sound is on, and
+        kiso_cmd (11) immediately stops sound generation [C: Minerva
+        m/inc/ipcmd stat_cmd ipc..so, kiso_cmd]."""
+        self._send_nibble(10)
+        for i in range(64):
+            self._send_bit(i & 1)
+        # status: answer bits MSB first, bit 1 = 0x02 -> index 6
+        self._send_nibble(1)
+        bits = self._read_bits(8)
+        self.assertEqual(bits[6], 1, 'ipc..so not reported while sounding')
+        self._send_nibble(11)                    # kiso_cmd
+        self.assertFalse(self.ipc.sound_on, 'kiso_cmd did not stop sound')
+        self._send_nibble(1)
+        bits = self._read_bits(8)
+        self.assertEqual(bits[6], 0, 'ipc..so still set after kiso_cmd')
+
     def test_status_key_held(self):
         self.ipc.press('A')
         self._send_nibble(1)
@@ -851,6 +884,28 @@ class TestMinervaBootEcho(unittest.TestCase):
     def _r32(m, a):
         return ((m.bus.read8(a) << 24) | (m.bus.read8(a + 1) << 16) |
                 (m.bus.read8(a + 2) << 8) | m.bus.read8(a + 3))
+
+    def test_beep_command_drives_the_speaker(self):
+        """Milestone 34: the QL 'bell' is the SuperBASIC BEEP command
+        [C]. bp/beep.asm builds an IPCOM packet on the stack and runs it
+        through bf_ipcom via MT.EXTOP: FIRST a kiso_cmd (11, kill any
+        beeping) — always sent, even with parameters — THEN, if
+        parameters follow, an inso_cmd (10, initiate sound process)
+        with 16 bytes of parameters (pitch1, pitch2, interval, 16-bit
+        duration, step/wrap/random/fuzz) [C: Minerva m/inc/ipcmd].
+        BEEP with NO parameters sends ONLY the kill command ("kill any
+        beeping"). So: 'beep 100,60' (2 parameters, a valid count) must
+        leave the IPC speaker sounding, and a following bare 'beep'
+        must kill it again."""
+        m = self._booted_prompt_machine()
+        m.type_line('beep 100,60')
+        self.assertTrue(m.ipc.sound_on,
+                        'BEEP 100,60 did not set the IPC speaker '
+                        '(no inso_cmd reached the 8049)')
+        m.type_line('beep')                     # no params: kill only
+        self.assertFalse(m.ipc.sound_on,
+                         'bare BEEP did not kill the sound '
+                         '(no kiso_cmd reached the 8049)')
 
 
 if __name__ == '__main__':
