@@ -8,6 +8,7 @@ from ql.chips.zx8302 import (ZX8302, INT_FRAME, INT_TRANSMIT, INT_GAP,
                              MASK_TRANSMIT, MASK_GAP)
 from ql.chips.zx8301 import ZX8301, ROW_BYTES, MODE4_W, MODE4_H
 from ql.ipc.ipc8049 import IPC8049, KEYPOS
+from ql.sys.keyboard import Keyboard
 from ql.sys.mdv import MicrodriveCartridge, Microdrive, SECTOR_BYTES
 from ql.sys.qlbus import QLMachine, CYCLES_PER_FRAME
 from ql.m68k.core import CPU
@@ -294,6 +295,65 @@ class TestIPC(unittest.TestCase):
         self.assertEqual(count[3], 0)            # held flag clear too
 
 
+class TestTypeChar(unittest.TestCase):
+    """Milestone 30: host-char -> (QL base key, SHIFT) translation.
+    The ROM does the final glyph from the keydef sca nibble [C: Minerva
+    tb/english/kbenc.asm shftab: shifted digit row is )!@#$%^&*(,
+    ,-./;='` give <_>?:+"~]; type_char only picks which key to press.
+    A physically held SHIFT is not released by type_char."""
+
+    def setUp(self):
+        self.kb = Keyboard(IPC8049())
+        self.ipc = self.kb.ipc
+
+    def keynum(self, name):
+        return (KEYPOS[name][0] << 3) | KEYPOS[name][1]
+
+    def test_lowercase_letter_plain(self):
+        self.kb.type_char('a')
+        self.assertEqual(self.ipc.keydefs, [(self.keynum('A'), 0)])
+
+    def test_uppercase_letter_holds_shift(self):
+        self.kb.type_char('A')
+        self.assertEqual(self.ipc.keydefs, [(self.keynum('A'), 0x04)])
+        self.assertFalse(self.ipc.is_down('SHIFT'))
+
+    def test_shifted_digit_row(self):
+        for host, base in [('!', '1'), ('@', '2'), ('#', '3'),
+                           ('$', '4'), ('%', '5'), ('^', '6'),
+                           ('&', '7'), ('*', '8'), ('(', '9'),
+                           (')', '0')]:
+            self.ipc.keydefs.clear()
+            self.kb.type_char(host)
+            self.assertEqual(self.ipc.keydefs,
+                             [(self.keynum(base), 0x04)], host)
+
+    def test_shifted_punctuation(self):
+        for host, base in [('<', 'COMMA'), ('_', 'MINUS'), ('>', 'DOT'),
+                           ('?', 'SLASH'), (':', 'SEMICOLON'),
+                           ('+', 'EQUAL'), ('"', 'QUOTE'), ('~', 'GRAVE')]:
+            self.ipc.keydefs.clear()
+            self.kb.type_char(host)
+            self.assertEqual(self.ipc.keydefs,
+                             [(self.keynum(base), 0x04)], host)
+
+    def test_ctrl_tap_wraps_ctrl(self):
+        self.kb.type_char('c', ctrl=True)
+        self.assertEqual(self.ipc.keydefs, [(self.keynum('C'), 0x02)])
+        self.assertFalse(self.ipc.is_down('CTRL'))
+
+    def test_held_shift_not_released(self):
+        self.kb.key_down('SHIFT')
+        self.kb.type_char('A')
+        self.assertTrue(self.ipc.is_down('SHIFT'))
+        self.kb.key_up('SHIFT')
+
+    def test_unknown_char_ignored(self):
+        self.kb.type_char('\x01')
+        self.kb.type_char('')
+        self.assertEqual(self.ipc.keydefs, [])
+
+
 class TestAutorepeat(unittest.TestCase):
     """Milestone 29: IPC autorepeat. A held non-modifier key is
     re-queued as a keydef after repeat_delay (default 0.5 s = 25
@@ -542,6 +602,57 @@ class TestMinervaBootEcho(unittest.TestCase):
         first = min(rows_typed)
         self.assertTrue(any(r >= first + 6 for r in rows_typed),
                         'redraw stayed on the typed row: line not executed')
+
+    def test_shift_types_uppercase(self):
+        """Milestone 30: the ROM does the SHIFT work from the keydef
+        sca nibble [C: Minerva tb_kbenc, letters eor $20]. Type
+        SHIFT+p then plain p and assert the SuperBASIC edlin line
+        buffer receives 'P' then 'p' at consecutive addresses (the
+        QDOS keyboard queue at $2808B carries the same bytes)."""
+        m = QLMachine()
+        m.zx8302.set_rtc_from_host = lambda: None   # deterministic boot
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'roms',
+                               'Minerva_1.98a1.bin'), 'rb') as f:
+            m.load_rom(f.read())
+        m.boot()
+        for _ in range(800):
+            m.run_frame()
+
+        def tap(ch, shift=False):
+            if shift:
+                m.keyboard.key_down('SHIFT')
+            m.keyboard.key_down(ch)
+            for _ in range(4):
+                m.run_frame()
+            m.keyboard.key_up(ch)
+            for _ in range(4):
+                m.run_frame()
+            if shift:
+                m.keyboard.key_up('SHIFT')
+            for _ in range(2):
+                m.run_frame()
+
+        orig_write8 = m.bus.write8
+        buf = []
+        def spy(addr, val):
+            if 0x3F500 <= addr < 0x3F600 and val in (0x50, 0x70):
+                buf.append((addr, val))
+            orig_write8(addr, val)
+        m.bus.write8 = spy
+        try:
+            tap('p', shift=True)
+            self.assertTrue(any(v == 0x50 for _, v in buf),
+                            'no P in the line buffer after SHIFT+p')
+            addr_p = [a for a, v in buf if v == 0x50][-1]
+            buf.clear()
+            tap('p', shift=False)
+            self.assertTrue(any((a, v) == (addr_p + 1, 0x70) for a, v in buf),
+                            'no p at buffer+1 after plain p')
+        finally:
+            m.bus.write8 = orig_write8
+        self.assertEqual(m.bus.read8(addr_p), 0x50)
+        self.assertEqual(m.bus.read8(addr_p + 1), 0x70)
 
 
 if __name__ == '__main__':

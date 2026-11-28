@@ -45,6 +45,11 @@ def main(argv=None):
             elif ev.type == pygame.KEYDOWN:
                 if ev.key == pygame.K_ESCAPE:
                     running = False
+                elif ev.unicode and ev.unicode.isprintable():
+                    # Modifier-aware: the host char decides SHIFT
+                    # (type_char holds it only around the key press,
+                    # so a physically held SHIFT stays held). [S]
+                    m.keyboard.type_char(ev.unicode)
                 else:
                     m.keyboard.key_down(pygame.key.name(ev.key))
             elif ev.type == pygame.KEYUP:
