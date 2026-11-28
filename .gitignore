@@ -1,4 +1,4 @@
-roms/*.rom
-*.rom
+# ROM and disk images: may be committed for development purposes
+# (presumed abandonware unless informed otherwise — see README policy)
 __pycache__/
 *.pyc
