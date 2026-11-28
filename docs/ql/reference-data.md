@@ -21,7 +21,7 @@ conformance test. House rule: never guess past a TBD.
 
 | Address | Read | Write |
 |---|---|---|
-| 0x18000-0x18003 | RTC, 32-bit big-endian seconds (epoch 1979) | 0x18000/01 RTC set [TBD semantics] |
+| 0x18000-0x18003 | RTC, 32-bit big-endian seconds (epoch 1979) | 0x18000/01 RTC set (see below) [C: Minerva m/inc/pc] |
 | 0x18002 | | transmit control: baud = 19200 >> (v&7), bits 3-4 select SER1/SER2/MDV/NET |
 | 0x18003 | | IPC command: bit0 start, bit1 data, bit2 stop |
 | 0x18020 | status | microdrive control |
@@ -39,6 +39,26 @@ Pending bits: b0 EXTERNAL, b1 GAP, b2 INTERFACE, b3 TRANSMIT, b4 FRAME.
 Masks: 0x20 TRANSMIT, 0x40 FRAME, 0x80 EXTERNAL.
 
 Interrupts go to the 68008 at level 2, autovector 26. [S] GAP level.
+
+### RTC set handshake [C: Minerva m/inc/pc]
+
+MAME's `zx8302_device::rtc_w` is an unimplemented TODO, so Minerva's own
+`m/inc/pc` header is the ground truth:
+
+- Writing **anything** to `pc_clock` ($18000) resets the running counter to
+  zero.
+- A byte written to `pc_clock+1` ($18001) increments selected bytes of the
+  current time: a zero in **bit 4** increments the MSB (read back from
+  $18000); zeros in bits 3, 2, 1 increment the bytes of lesser
+  significance. Bits 7-5 and 0 are not significant.
+- Carry law: *"As soon as the sign bit of a byte is set, the next more
+  significant byte can no longer be incremented directly, only by
+  propagation of carry."* Implemented as: a direct increment of byte n is
+  ignored while byte n-1 has bit 7 set; overflow carry is plain binary
+  (0xFF -> 0x00 + carry). The exact silicon carry chain past the sign-bit
+  quirk stays [TBD] until a conformance ROM run exercises it (no QDOS or
+  Minerva ROM code sets the clock; the famous QL limitation).
+- Reads ($18000-$18003) compose the four bytes big-endian, unchanged.
 
 ## Timing [C/S]
 

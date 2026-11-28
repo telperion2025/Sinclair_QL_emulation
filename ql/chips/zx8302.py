@@ -2,6 +2,12 @@
 
 Register facts from MAME zx8302.cpp + Minerva m/inc/pc + int2.asm:
   0x18000/01 RTC read  : 32-bit big-endian seconds counter (base 1979).
+                         RTC set handshake [C: Minerva m/inc/pc]: a write to
+                         0x18000 resets the counter to zero; writes to 0x18001
+                         increment selected bytes (zero bit 4 -> MSB, zero
+                         bits 3-1 -> lesser bytes; bits 7-5/0 ignored; a
+                         byte whose lower neighbour has its sign bit set
+                         cannot be incremented directly, only via carry).
   0x18020 status read  : b0 net, b1 TX full, b2 RX full, b3 MDV GAP,
                          b4 SER1 DTR, b5 SER2 CTS, b6 IPC busy,
                          b7 COMDATA answer bit from the IPC link.
@@ -42,7 +48,6 @@ class ZX8302:
 
     def __init__(self):
         self.rtc = 0x00010000              # arbitrary power-on value [S]
-        self._rtc_set = None               # staged halves of an RTC-set write
         self.rx_byte = 0                   # byte staged by the IPC over the link
         self.irq_pending = 0x00
         self.irq_mask = 0x00                 # transmit/interface/gap masks
@@ -87,15 +92,37 @@ class ZX8302:
         return 0x00                          # open register [S]
 
     def write_reg(self, off, val):
-        if off in (0x00, 0x01):
-            # RTC set. [TBD] MAME semantics: a 16-bit write to 0x18000 sets
-            # the counter's low half and a write to 0x18001 latches it into
-            # the running counter. Until the conformance ROM run confirms
-            # the exact handshake, keep the raw halves and document it.
-            if off == 0x00:
-                self._rtc_set = ((self._rtc_set or 0) & 0xFF00) | val
-            else:
-                self._rtc_set = ((self._rtc_set or 0) & 0x00FF) | (val << 8)
+        if off == 0x00:
+            # RTC set step 1: writing ANYTHING to pc_clock resets the
+            # running counter to zero [C: Minerva m/inc/pc "writing anything
+            # here resets the clock"].
+            self.rtc = 0
+            self.rtc_frac = 0.0
+            return
+        if off == 0x01:
+            # RTC set step 2: bytes written to pc_clock+1 increment
+            # selected bytes of the current time [C: Minerva m/inc/pc]:
+            #   a zero in bit 4    -> increment the MSB (read at $18000)
+            #   a zero in bits 3-1 -> increment the bytes of lesser
+            #                          significance (bit 3 -> byte 2, ...)
+            # Bits 7-5 and 0 are not significant. And: "as soon as the sign
+            # bit of a byte is set, the next more significant byte can no
+            # longer be incremented directly, only by propagation of
+            # carry" -> a direct increment of byte n is IGNORED while
+            # byte n-1 has its sign bit set [S: gate per pc.inc; the exact
+            # carry-chain behaviour past 0xFF stays [TBD] until ROM
+            # conformance, plain binary carry is implemented here].
+            for bit, idx in ((4, 3), (3, 2), (2, 1), (1, 0)):
+                if val & (1 << bit):
+                    continue               # set bit = byte not selected
+                if idx > 0 and (self.rtc >> (8 * (idx - 1))) & 0x80:
+                    continue               # gated by lower byte's sign bit
+                carry, i = 1, idx
+                while carry and i < 4:
+                    b = ((self.rtc >> (8 * i)) & 0xFF) + 1
+                    self.rtc = (self.rtc & ~(0xFF << (8 * i))) | ((b & 0xFF) << (8 * i))
+                    carry = 1 if b > 0xFF else 0
+                    i += 1
             return
         if off == 0x02:                      # transmit control
             self.baud_code = val & 0x07

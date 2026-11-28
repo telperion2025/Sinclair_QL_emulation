@@ -47,6 +47,67 @@ class TestZX8302(unittest.TestCase):
         self.assertEqual([zx.read_reg(o) for o in range(4)],
                          [0x01, 0x02, 0x03, 0x04])
 
+    # --- RTC set handshake [C: Minerva m/inc/pc] ---------------------
+    def test_rtc_write_resets_counter(self):
+        """Step 1: writing anything to $18000 resets the clock to zero."""
+        zx = ZX8302()
+        zx.rtc = 0xDEADBEEF
+        zx.write_reg(0x00, 0x5A)             # value is irrelevant [C]
+        self.assertEqual(zx.rtc, 0)
+        # a reset with an already-zero counter must stay zero
+        zx.write_reg(0x00, 0x00)
+        self.assertEqual(zx.rtc, 0)
+
+    def test_rtc_increment_selected_bytes(self):
+        """Step 2: zero bits 4-1 of a $18001 write increment those bytes
+        (bit 4 -> MSB ... bit 1 -> byte 0)."""
+        zx = ZX8302()
+        zx.rtc = 0
+        zx.write_reg(0x01, 0x00)              # all four bytes selected
+        self.assertEqual(zx.rtc, 0x01010101)
+        zx.write_reg(0x01, 0x1E)              # bits 4-1 all set: no-op
+        self.assertEqual(zx.rtc, 0x01010101)
+        zx.write_reg(0x01, 0x1C)              # only bit 1 clear: byte 0
+        self.assertEqual(zx.rtc, 0x01010102)
+        zx.write_reg(0x01, 0x10)              # bits 3-1 clear: bytes 2,1,0
+        self.assertEqual(zx.rtc, 0x01020203)
+        zx.write_reg(0x01, 0x02)              # bit 4-1 clear: bytes 3,2,1
+        self.assertEqual(zx.rtc, 0x02030303)
+
+    def test_rtc_increment_gated_by_sign_bit(self):
+        """A byte whose lower neighbour has bit 7 set cannot be incremented
+        directly, only via carry [C: Minerva m/inc/pc wording]."""
+        zx = ZX8302()
+        zx.rtc = 0x00008000                   # byte 1 sign bit set
+        zx.write_reg(0x01, 0x16)              # select byte 2 only (bit 3)
+        self.assertEqual(zx.rtc, 0x00008000)  # gated: byte 2 unchanged
+        zx.write_reg(0x01, 0x1A)              # byte 1 itself is not gated
+        self.assertEqual(zx.rtc, 0x00008100)  # (its neighbour byte 0 is clear)
+        zx.write_reg(0x01, 0x0E)              # select byte 3 only (bit 4)
+        self.assertEqual(zx.rtc, 0x01008100)  # free: byte 2 sign bit clear
+
+    def test_rtc_increment_carries(self):
+        """Plain-binary carry chain on overflow [S: pc.inc leaves the exact
+        carry law [TBD]; full-byte carry implemented]."""
+        zx = ZX8302()
+        zx.rtc = 0x000000FF
+        zx.write_reg(0x01, 0x1C)              # increment byte 0 only
+        self.assertEqual(zx.rtc, 0x00000100)
+
+    def test_rtc_handshake_state_machine_reaches_idle(self):
+        """Item 25 regression: after the full reset+increment handshake the
+        RTC sits idle-armed: reads back the composed value and keeps
+        ticking linearly."""
+        zx = ZX8302()
+        zx.rtc = 0x12345678
+        zx.write_reg(0x00, 0x00)              # step 1: reset
+        self.assertEqual(zx.rtc, 0)
+        for _ in range(3):                    # step 2: build MSB 0x03
+            zx.write_reg(0x01, 0x00)          # all bytes each time
+        self.assertEqual(zx.rtc, 0x03030303)
+        zx.advance(7_500_000, 7_500_000)     # one emulated second
+        self.assertEqual(zx.rtc, 0x03030304)  # idle-armed: ticks normally
+
     def test_irq_status_pending_only(self):
         zx = ZX8302()
         zx.raise_irq(INT_FRAME)
