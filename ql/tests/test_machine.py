@@ -353,6 +353,19 @@ class TestTypeChar(unittest.TestCase):
         self.kb.type_char('')
         self.assertEqual(self.ipc.keydefs, [])
 
+    def test_space_char_types_space(self):
+        """Milestone 32: ' ' maps to the SPACE matrix key, so full
+        command lines (with spaces!) can be typed via type_char and
+        key_down. Before this, spaces were silently dropped — the
+        milestone-28 test was really typing 'print1+1'."""
+        self.kb.type_char(' ')
+        self.assertEqual(self.ipc.keydefs, [(self.keynum('SPACE'), 0)])
+        self.ipc.keydefs.clear()
+        self.kb.key_down(' ')
+        self.assertTrue(self.ipc.is_down('SPACE'))
+        self.kb.key_up(' ')
+        self.assertFalse(self.ipc.is_down('SPACE'))
+
 
 class TestAutorepeat(unittest.TestCase):
     """Milestone 29: IPC autorepeat. A held non-modifier key is
@@ -452,6 +465,44 @@ class TestMachine(unittest.TestCase):
 
     def test_cycles_per_frame(self):
         self.assertEqual(CYCLES_PER_FRAME, 150000)
+
+    def test_type_line_never_overflows_keydef_buffer(self):
+        """Milestone 32/33: QLMachine.type_line advances frames between
+        characters so the 7-deep IPC keydef buffer is drained as the
+        ROM polls [C: Minerva m/inc/ipcmd count is 3 bits]. Even a long
+        line must not drop the oldest keydef (the 8049 drop-oldest
+        sets the lost flag). The fake ROM never polls the keyboard, so
+        this test drains the buffer each frame the way the real ROM's
+        per-frame poll does."""
+        m = QLMachine()
+        m.load_rom(self.fake_rom())
+        m.boot()
+        # emulate the ROM's one-poll-per-frame keydef consumption
+        real_run_frame = m.run_frame
+
+        def draining_run_frame():
+            real_run_frame()
+            m.ipc.keydefs.clear()
+
+        m.run_frame = draining_run_frame
+        m.type_line('print "hello, world"', enter=False,
+                    settle=0, dwell=1, gap=1)
+        self.assertFalse(m.ipc._lost,
+                         'type_line dropped a keydef (buffer overflow)')
+
+    def test_type_line_without_frames_would_overflow(self):
+        """The bug type_line fixes: type_char queues with no frame
+        advancement, so >7 back-to-back characters drop the oldest
+        keydef (drop-oldest is correct 8049 behaviour). This pins the
+        law the slow boot tests depend on."""
+        m = QLMachine()
+        m.load_rom(self.fake_rom())
+        m.boot()
+        for ch in 'edit 10':          # 7 chars = exactly the depth
+            m.keyboard.type_char(ch)
+        self.assertFalse(m.ipc._lost)
+        m.keyboard.type_char('0')     # 8th char overflows
+        self.assertTrue(m.ipc._lost, 'expected drop-oldest overflow')
 
 
 class TestMDV(unittest.TestCase):
@@ -743,6 +794,63 @@ class TestMinervaBootEcho(unittest.TestCase):
             m.bus.write8 = orig_write8
         self.assertTrue(any(v & 0x10 for v in vals),
                         'CTRL+SPACE never set sx_event bit 4 (break event)')
+
+    def test_edit_command_recalls_program_line(self):
+        """Milestone 32: there is NO physical EDIT key on the QL. The
+        Minerva keytab assigns all 64 matrix crossings (no $9D code
+        exists anywhere in the ROM), and the QL User Guide documents
+        only the SuperBASIC EDIT command [C]. So this milestone
+        verifies the real thing: EDIT as a SuperBASIC command. Type
+        a program line, then 'edit 10' — SuperBASIC detokenises the
+        stored line back into the line editor and prints it [C:
+        Minerva sb/unvr.asm bp_detok flow, bp/renum.asm EDIT sets
+        bv_edlin/bv_auto]. Observable: console text capture via font
+        reads (see below). The detokenised recall is in KEYWORD CAPS
+        ('10 PRINT') while everything we type is echoed in lowercase,
+        so the assertion cannot match our own input."""
+        m = self._booted_prompt_machine()
+
+        r32 = self._r32
+        sx_base = r32(m, 0x2807C)             # sv_chtop [C: inc/sv]
+        font = r32(m, sx_base + 0x28)         # sx_f0 default primary font [C: inc/sx]
+        self.assertTrue(0x8000 <= font < 0x10000,
+                        'font pointer looks wrong: %#x' % font)
+
+        # Enter a program line first
+        m.type_line('10 print')
+
+        # Spy font reads (console output) from here on: the console
+        # driver reads each printed character's glyph from the font
+        # table, so font reads decode the printed text. Glyph law:
+        # char = (addr - font - 2)//9 + 31 [S, empirical].
+        orig_read8 = m.bus.read8
+        chars = []
+        def spy(addr):
+            if font <= addr < font + 9 * 256:
+                d = addr - font - 2
+                if d >= 0 and d % 9 == 0:
+                    chars.append(chr(d // 9 + 31))
+            return orig_read8(addr)
+        m.bus.read8 = spy
+        try:
+            m.type_line('edit 10')
+        finally:
+            m.bus.read8 = orig_read8
+
+        # collapse consecutive duplicates (cursor blink redraws)
+        out = []
+        for c in chars:
+            if not out or out[-1] != c:
+                out.append(c)
+        text = ''.join(out)
+        self.assertIn('10 PRINT', text,
+                      'EDIT did not recall line 10 (console capture '
+                      'was %r)' % text)
+
+    @staticmethod
+    def _r32(m, a):
+        return ((m.bus.read8(a) << 24) | (m.bus.read8(a + 1) << 16) |
+                (m.bus.read8(a + 2) << 8) | m.bus.read8(a + 3))
 
 
 if __name__ == '__main__':

@@ -96,6 +96,30 @@ class QLMachine:
         for _ in range(frames):
             self.run_frame()
 
+    # ------------------------------------------------------ typed input
+    def type_line(self, text, enter=True, settle=60,
+                  dwell=4, gap=4):
+        """Type a whole line of host text at the ROM, one character per
+        keydef, advancing frames between characters. This is the ONLY
+        safe way to type multi-character text headlessly: the IPC
+        keydef buffer is 7 deep and the ROM consumes one keydef per
+        frame poll [C: Minerva m/inc/ipcmd count is 3 bits], so
+        queueing more than 7 characters without running frames drops
+        the oldest (drop-oldest is correct 8049 behaviour, but it
+        silently truncates the FRONT of the line). The pygame
+        front-end does not need this: its frame loop advances frames
+        between host key events."""
+        for ch in text:
+            self.keyboard.type_char(ch)
+            self.run(dwell)
+            self.run(gap)
+        if enter:
+            self.keyboard.key_down('ENTER')
+            self.run(dwell)
+            self.keyboard.key_up('ENTER')
+            self.run(gap)
+            self.run(settle)
+
     def screenshot_ppm(self, path):
         w, h, fb = self.zx8301.render()
         with open(path, 'wb') as f:

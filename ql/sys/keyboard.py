@@ -16,7 +16,8 @@ from ql.ipc.ipc8049 import IPC8049, KEYPOS   # re-export for convenience
 
 # Host key name normalisation: pygame key -> QL key name [S]
 HOST_KEYS = {
-    'escape': 'ESC', 'space': 'SPACE', 'tab': 'TAB',
+    'escape': 'ESC', 'space': 'SPACE', ' ': 'SPACE', 'spacebar': 'SPACE',
+    'tab': 'TAB',
     'return': 'ENTER', 'enter': 'ENTER',
     'left shift': 'SHIFT', 'right shift': 'SHIFT',
     'left ctrl': 'CTRL', 'right ctrl': 'CTRL',
