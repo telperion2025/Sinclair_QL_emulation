@@ -135,6 +135,29 @@ clock is scaled by the same factor (`CORE_TIMING_FACTOR = 4` in
 `ql/sys/mdv.py`) until the core models internal cycles; the real
 600-cycle law above stays pinned.
 
+## Directory entry endianness [C: inc/md + ut_cstr probe]
+
+The md_denam name-length word (entry offset 14) is a BIG-endian
+word, like every QDOS length-prefixed string: `ut_cstr` compares
+the two length words word-wise, so a byte-swapped length word never
+matches and every named open returns "not found" while DIR (which
+never compares names) still lists entries. Caught by spying
+ut_cstr's two operands during `load mdv1_prog`: channel name
+`00 04 'prog'` vs entry `04 00 'prog'` [C: ROM-level probe,
+milestone 38].
+
+## Boot file law [C: Minerva sb/start.asm]
+
+sb_start looks for a boot file AFTER the F1-F4 startup wait: it
+tries to open plain `boot` first, then `mdv1_boot`; on success the
+file channel becomes SuperBASIC's command channel (bv_comch), so
+the file's text lines execute as commands — the QL boots FROM the
+cartridge. With no boot file the open fails not-found and the
+machine enters SuperBASIC from the console. A plain ASCII file of
+SuperBASIC commands is sufficient (slow test TestMinervaMDVRead.
+test_boot_file_executes: `print "mdv boot ok"` in a `boot` file
+prints after the wait, nothing typed).
+
 ## Status
 
 - Container model (686 x 255, single tape), header parsing, checksum
@@ -150,6 +173,11 @@ clock is scaled by the same factor (`CORE_TIMING_FACTOR = 4` in
   map and directory through the bitstream path, and
   `dir mdv1_` lists the files at the prompt (slow test
   `TestMinervaMDVRead`). Milestone 37 complete.
+- ROM boots FROM MDV (milestone 38): sb_start's `boot` / `mdv1_boot`
+  open now succeeds through the full fs.open path (io_fopen ->
+  dd_mdvop directory search -> ut_cstr name match) and the boot
+  file's command lines execute (slow test
+  `test_boot_file_executes`).
 - Loading a REAL dump (e.g. `ABA245.mdv`) through the same path is
   milestone 36/39 territory; the FS-tool caveat above applies.
 - `ql/tools/mdvtool.py` creates and inspects images (per-sector

@@ -1175,6 +1175,61 @@ class TestMinervaMDVRead(unittest.TestCase):
                       'DIR did not print the medium name (console '
                       'capture was %r)' % text)
 
+    def test_boot_file_executes(self):
+        """Milestone 38: the ROM boots FROM MDV. sb_start tries to
+        open plain 'boot' first, then 'mdv1_boot' [C: sb/start.asm
+        getboot]; on success the file becomes the SuperBASIC command
+        channel (bv_comch), so the file's lines execute as commands.
+        Observable: the boot file's PRINT output appears on the
+        console after the sb_start F1-F4 wait, with nothing typed."""
+        from ql.sys.mdv import build_qdos_image
+        m = QLMachine()
+        m.zx8302.set_rtc_from_host = lambda: None
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'roms',
+                               'Minerva_1.98a1.bin'), 'rb') as f:
+            m.load_rom(f.read())
+        m.attach_mdv(build_qdos_image(
+            name='bootmdv',
+            files=[('boot', b'print "mdv boot ok"\n' + b'\x00' * 8)],
+            n_sectors=12))
+        m.boot()
+
+        # console capture: install the spy AFTER boot (the machine
+        # rebuilds its bus object in boot()) and resolve the font
+        # pointer lazily once the sysvar block is up.
+        orig_read8 = m.bus.read8
+        chars = []
+        font = [0]
+
+        def spy(addr):
+            f = font[0]
+            if f and f <= addr < f + 9 * 256:
+                d = addr - f - 2
+                if d >= 0 and d % 9 == 0:
+                    chars.append(chr(d // 9 + 31))
+            return orig_read8(addr)
+
+        m.bus.read8 = spy
+        try:
+            for i in range(1250):   # boot + F1-F4 wait + boot file
+                m.run_frame()
+                if i == 100 and not font[0]:
+                    sx_base = self._r32(m, 0x2807C)     # sv_chtop
+                    font[0] = self._r32(m, sx_base + 0x28)  # sx_f0
+        finally:
+            m.bus.read8 = orig_read8
+
+        out = []
+        for c in chars:
+            if not out or out[-1] != c:
+                out.append(c)
+        text = ''.join(out)
+        # the dedup collapses the doubled 'o' in 'boot'
+        self.assertIn('mdv bot ok', text,
+                      'the boot file was not executed (console '
+                      'capture was %r)' % text)
+
 
 if __name__ == '__main__':
     unittest.main()

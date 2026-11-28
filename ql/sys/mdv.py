@@ -244,7 +244,10 @@ def _dir_entry(length, name='', access=0, typ=0):
     e[4] = access                                # md_deacs
     e[5] = typ                                   # md_detyp
     nb = name.encode('ascii')[:36]
-    e[DIR_NAME_OFF] = len(nb) & 0xFF             # md_denam length word
+    # md_denam length word is BIG-endian like every QDOS string
+    # (ut_cstr compares it word-wise; a byte-swapped word never
+    # matches, caught via ROM-level probe on io_fopen/dd_mdvop)
+    e[DIR_NAME_OFF:DIR_NAME_OFF + 2] = len(nb).to_bytes(2, 'big')
     e[DIR_NAME_OFF + 2:DIR_NAME_OFF + 2 + len(nb)] = nb
     return bytes(e)
 
