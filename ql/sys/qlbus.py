@@ -88,6 +88,7 @@ class QLMachine:
             self._update_ipl()
         self.frame_irq()
         self.zx8302.advance(budget, CPU_HZ)
+        self.ipc.advance()                # 50 Hz keyboard autorepeat tick
         self.frames += 1
         return self.zx8301.render()
 

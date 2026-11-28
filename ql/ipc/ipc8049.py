@@ -90,8 +90,18 @@ _LCG_INC = 0x3039
 class IPC8049:
     """Functional 8049: bit-granular link protocol + keyboard + speaker."""
 
-    def __init__(self, zx8302=None):
+    FPS = 50                                 # QL frame rate [C]
+
+    def __init__(self, zx8302=None, repeat_delay=0.5, repeat_period=0.05):
         self.zx8302 = zx8302
+        # Autorepeat: the 8049 re-emits a held key as a fresh keydef
+        # after an initial delay, then at the repeat period. Values are
+        # constructor knobs in seconds; the defaults (0.5 s delay,
+        # 20 repeats/s) are approximations [S] — the exact 8049
+        # firmware timings are [TBD] pending ipc8049.zip timing
+        # analysis.
+        self.repeat_delay = repeat_delay
+        self.repeat_period = repeat_period
         # link state, as seen through $18020
         self.busy = 0                 # bit 6: set while a bit is consumed
         self.comdata = 1              # bit 7: answer line (idle high)
@@ -110,6 +120,8 @@ class IPC8049:
         self._mods = 0                 # shift<<2 | ctrl<<1 | alt
         # sound
         self.sound_on = False
+        # autorepeat: key name -> frames held
+        self._held = {}
         # serial / misc
         self.baud_code = 0
         self._rand = 0x2545            # 8049 random seed [S]
@@ -266,6 +278,18 @@ class IPC8049:
         self._state = 'answer'
 
     # -------------------------------------------------------- keyboard
+    def _queue_keydef(self, name):
+        """Queue a keydef for a non-modifier key with current mods.
+        Repeated keydefs reuse the matrix state (the key is already
+        down) — the 8049 just reports it again [S]."""
+        row, bit = KEYPOS[name]
+        code = (row << 3) | bit
+        self._last_code = code
+        if len(self.keydefs) >= MAX_KEYDEFS:
+            self.keydefs.pop(0)              # drop oldest, set lost flag
+            self._lost = True
+        self.keydefs.append((code, self._mods))
+
     def press(self, name):
         pos = KEYPOS.get(name)
         if pos is None:
@@ -280,12 +304,8 @@ class IPC8049:
             else:
                 self._mods |= 0x01
             return
-        code = (row << 3) | bit
-        self._last_code = code
-        if len(self.keydefs) >= MAX_KEYDEFS:
-            self.keydefs.pop(0)              # drop oldest, set lost flag
-            self._lost = True
-        self.keydefs.append((code, self._mods))
+        self._queue_keydef(name)
+        self._held[name] = 0
 
     def release(self, name):
         pos = KEYPOS.get(name)
@@ -293,6 +313,7 @@ class IPC8049:
             return
         row, bit = pos
         self.matrix[row] &= ~(1 << bit)
+        self._held.pop(name, None)
         if name in MODIFIERS:
             if name == 'SHIFT':
                 self._mods &= ~0x04
@@ -300,6 +321,21 @@ class IPC8049:
                 self._mods &= ~0x02
             else:
                 self._mods &= ~0x01
+
+    def advance(self, frames=1):
+        """Per-frame autorepeat tick. Called by QLMachine.run_frame
+        once per 50 Hz frame. After repeat_delay, a held non-modifier
+        key is re-queued every repeat_period seconds with the CURRENT
+        modifier state (the sca nibble is sampled at repeat time [S])."""
+        if not self._held:
+            return
+        delay = max(1, round(self.repeat_delay * self.FPS))
+        period = max(1, round(self.repeat_period * self.FPS))
+        for name in list(self._held):
+            self._held[name] += frames
+            t = self._held[name]
+            if t >= delay and (t - delay) % period == 0:
+                self._queue_keydef(name)
 
     def is_down(self, name):
         pos = KEYPOS.get(name)

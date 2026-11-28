@@ -7,7 +7,7 @@ from ql.sys.memorymap import MemoryMap, ROM_SIZE, RAM_BASE, IO_BASE
 from ql.chips.zx8302 import (ZX8302, INT_FRAME, INT_TRANSMIT, INT_GAP,
                              MASK_TRANSMIT, MASK_GAP)
 from ql.chips.zx8301 import ZX8301, ROW_BYTES, MODE4_W, MODE4_H
-from ql.ipc.ipc8049 import IPC8049
+from ql.ipc.ipc8049 import IPC8049, KEYPOS
 from ql.sys.mdv import MicrodriveCartridge, Microdrive, SECTOR_BYTES
 from ql.sys.qlbus import QLMachine, CYCLES_PER_FRAME
 from ql.m68k.core import CPU
@@ -292,6 +292,64 @@ class TestIPC(unittest.TestCase):
         self._send_nibble(8)
         count = self._read_bits(4)
         self.assertEqual(count[3], 0)            # held flag clear too
+
+
+class TestAutorepeat(unittest.TestCase):
+    """Milestone 29: IPC autorepeat. A held non-modifier key is
+    re-queued as a keydef after repeat_delay (default 0.5 s = 25
+    frames), then every repeat_period (default 0.05 s = 2 frames,
+    round(0.05*50)); the sca modifier nibble is sampled at repeat
+    time; releasing stops it; modifiers never repeat. [S] timings are
+    constructor knobs (exact 8049 firmware timings [TBD])."""
+
+    def setUp(self):
+        self.ipc = IPC8049()
+        self.code_a = (KEYPOS['A'][0] << 3) | KEYPOS['A'][1]
+
+    def test_initial_delay_then_repeats(self):
+        self.ipc.press('A')
+        self.assertEqual(self.ipc.keydefs, [(self.code_a, 0)])
+        for _ in range(24):                 # 0.48 s: still only the press
+            self.ipc.advance()
+        self.assertEqual(self.ipc.keydefs, [(self.code_a, 0)])
+        self.ipc.advance()                  # frame 25: first repeat
+        self.assertEqual(len(self.ipc.keydefs), 2)
+        self.assertEqual(self.ipc.keydefs[1][0], self.code_a)
+        self.ipc.advance()                  # frame 26: gap
+        self.assertEqual(len(self.ipc.keydefs), 2)
+        self.ipc.advance()                  # frame 27: second repeat
+        self.assertEqual(len(self.ipc.keydefs), 3)
+
+    def test_repeat_samples_current_modifiers(self):
+        self.ipc.press('A')
+        self.ipc.press('SHIFT')             # mods go down AFTER the key
+        for _ in range(25):
+            self.ipc.advance()
+        self.assertEqual(self.ipc.keydefs[-1], (self.code_a, 0x04))
+        self.ipc.release('SHIFT')
+        for _ in range(3):
+            self.ipc.advance()
+        self.assertEqual(self.ipc.keydefs[-1], (self.code_a, 0))
+
+    def test_release_stops_repeat(self):
+        self.ipc.press('A')
+        for _ in range(10):
+            self.ipc.advance()
+        self.ipc.release('A')
+        for _ in range(40):
+            self.ipc.advance()
+        self.assertEqual(self.ipc.keydefs, [(self.code_a, 0)])
+
+    def test_modifiers_never_queue_or_repeat(self):
+        self.ipc.press('SHIFT')
+        for _ in range(100):
+            self.ipc.advance()
+        self.assertEqual(self.ipc.keydefs, [])
+
+    def test_advance_by_frames_argument(self):
+        self.ipc.press('A')
+        self.ipc.advance(25)                 # whole delay in one call
+        self.assertEqual(len(self.ipc.keydefs), 2)
 
 
 class TestMachine(unittest.TestCase):
