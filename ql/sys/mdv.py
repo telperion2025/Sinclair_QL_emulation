@@ -1,54 +1,65 @@
-"""Microdrive (MDV) subsystem: sector-level .mdv image model. [C]
+"""Microdrive (MDV) subsystem: sector-level .mdv image model + the
+functional byte-pair tape/drive model the ZX8302 reads. [C]
 
 A .mdv image is a RAW byte stream with NO file header [C: sQLux
-src/qlmdv.c mdv_next_sector, verified on a real archive dump]. The
-standard image is 255 sectors x 686 bytes = 174,930 bytes; image order
-is physical tape order, and the sector numbers stored in the headers
-are SCATTERED (a format assigns numbers as the tape spins, so sector
-n is not at image position n) [C: Minerva md/formt.asm shbeg..shend,
-verified on dump]. sQLux reads any image up to 88,000 words as a short
-tape (big-endian word stream, byte-compatible with 686-byte-sector
-images) [C: sQLux mdv.c].
+src/qlay.c, verified on a real archive dump]. The standard image is
+255 sectors x 686 bytes = 174,930 bytes; short tapes (any whole number
+of 686-byte sectors up to 255) are also accepted, per the sQLux
+short-tape law [C: sQLux mdv.c reads any image <= 88,000 words]. Image
+order is physical tape order; sector numbers in headers are SCATTERED.
+
+Drive model [C: MAME src/devices/imagedev/microdrv.cpp +
+src/mame/sinclair/zx8302.cpp, cross-verified against Minerva md/*]:
+
+The physical tape is two tracks read by two heads; the 686-byte sector
+stream is split into BYTE PAIRS (left/right track = even/odd bytes of
+the image stream). One pair passes the heads every 80us (600 cycles at
+7.5MHz, 40us per byte [C: Minerva md/read.asm preamble + MAME 100kHz
+per track]); in this emulator the pair clock is scaled by
+CORE_TIMING_FACTOR while the core lacks internal-cycle timing [S]. The ZX8302 delivers bytes to the CPU only after a sync
+hunt: writing pc_mctrl with the select-clock bit (b1) set ARMS the hunt;
+the consumed preamble is discarded and delivery starts with the byte
+pair AFTER an 0xFF/0xFF pair [C: MAME zx8302 MDV_SYNC_SEARCH on FF FF,
+matching Minerva's 10x00+FFFF / 6+2 preambles]. Track register 1
+(0x18022) reads the left byte, track register 2 (0x18023) the right
+byte; reading register 2 clears RX-full [C: MAME mdv_track_r].
+
+The tape timeline per image sector is 378 pairs [C: MAME]:
+  pairs 0-13   : image bytes 0-27   (preamble, FF FF sync, 14-byte
+                sector header, checksum)
+  pairs 14-48  : 35-pair erased inter-record gap (2.8ms)
+  pairs 49-317 : image bytes 28-565 (block preamble, FF FF, 2-byte
+                block header + checksum, data preamble, 512 data,
+                checksum)
+  pairs 318-377: 60-pair erased sector gap (4.8ms)  [the image bytes
+                566-685 filler map onto this erased region]
+Erased pairs drive the GAP level (status b3) high; a rising gap level
+raises the gap interrupt when its mask is enabled, and the interrupt
+REGENERATES at interrupt-acknowledge time while the level stays high
+[C: MAME gap_w + irq_acknowledge_w "Minerva relies on this"]. A blank
+sector (no FF FF at image bytes 10-11) is fully erased; a sector with
+a header but no block sync (bytes 38-39) is header-only [C: MAME
+tape_from_image].
 
 Per-sector layout (686 bytes) [C: Minerva md/write.asm preambles +
-md/formt.asm header layout, verified on dump; cross-ref qlay.c]:
+md/formt.asm; see docs/ql/mdv-format.md for the full table].
 
-    0-11    header preamble: 10x 0x00, then FF FF sync
-    12-25   sector header: 0xFF flag, sector number, 10-char medium
-            name (space padded), 2 random bytes
-    26-27   header checksum (LSB first)
-    28-37   block write preamble: 10x 0x00
-    38-39   FF FF sync
-    40-41   block header record: file number, block number
-    42-43   block-header checksum (LSB first)
-    44-51   data preamble: 6x 0x00, then FF FF sync
-    52-563  512 data bytes
-    564-565 data checksum (LSB first)
-    566-685 gap (0x5A filler in real dumps) [S]
+Checksum law [C: md/write.asm wdcs + md/read.asm]: checksum =
+0x0F0F + sum(bytes) (16-bit), stored LSB first. The ROM verifies the
+data checksum and block-header checksum but never the sector-header
+checksum (md_sectr checks only the flag byte 0xFF) [C].
 
-Checksum law [C: md/write.asm wdcs macro + md/read.asm md_cksum]:
-checksum = 0x0F0F + sum(bytes) (16-bit), stored on tape LSB FIRST.
+FS-tool image caveat [S, empirical]: some archive images carry a
+0x0FFA header-checksum law and format-time block-header checksums on
+rewritten sectors; those fail the ROM's read law (see docs).
 
-Special file numbers [C: formt.asm st_*]: 0xF8 map, 0xFD free,
-0xFE grot (bad map copy), 0xFF bad; 0x80 marks the alternate map
-[S: qlay.c]. The ROM verifies the data checksum and block-header
-checksum on read but NEVER the sector-header checksum (md_sectr
-checks only that the flag byte is 0xFF) [C: md/read.asm].
-
-Caveat [S, empirical on archive dumps]: some real images (written by
-FS-level tools for trap-based emulators such as uQLx) carry a header
-checksum of 0x0FFA + sum(header bytes 12-25) and rewritten file sectors
-keep FORMAT-TIME block-header checksums (e.g. 0x100C for the st_free
-FD/00 record) while bytes 40-41 hold the new file/block. Such images
-fail the ROM's checksum law; bitstream readers treat them as
-unreadable or fix them up. See docs/ql/mdv-format.md.
+Special file numbers [C formt.asm]: 0xF8 map, 0x80 alternate map
+[S qlay.c], 0xFD free, 0xFE grot, 0xFF bad.
 """
 
 SECTOR_BYTES = 686              # [C] 686-byte sectors on tape
-SECTORS = 255                   # [C] 255 sectors, single loop of tape
+SECTORS = 255                   # [C] full-tape sector count
 IMAGE_BYTES = SECTOR_BYTES * SECTORS   # 174,930 [C]
-MAX_WORDS = 88000                # [C: sQLux mdv.c] short-tape limit
-                                # 88,000 words = 176,000 bytes
 
 # Sector byte offsets [C: md/write.asm, md/formt.asm, qlay.c]
 HDR_PREAMBLE = 0        # 10 x 0x00
@@ -67,10 +78,37 @@ DAT_PREAMBLE = 44       # 6 x 0x00
 DAT_SYNC = 50           # FF FF [C: write.asm wr_rec "preamble of 6+2"]
 DATA = 52                # 512 data bytes
 DAT_CK = 564             # data checksum, LSB first
-GAP = 566                # 120-byte inter-sector gap [S]
+GAP = 566                # 120-byte inter-sector filler [S]
 
 CK_SEED = 0x0F0F         # [C: md/read.asm md_cksum, write.asm wdcs]
 HDR_TOOL_CK_SEED = 0x0FFA  # [S] FS-tool images only, see module docstring
+
+# Special file numbers [C: formt.asm st_*]
+ST_MAP = 0xF8
+ST_FREE = 0xFD
+ST_GROT = 0xFE
+ST_BAD = 0xFF
+
+# Byte-pair tape timeline [C: MAME microdrv.cpp]
+PAIR_CYCLES_REAL = 600        # [C] 80us per pair at 7.5MHz (40us/byte)
+# The m68k core charges bus slots only and does not yet model
+# per-instruction internal cycles (design-spec S6 accuracy pass), so a
+# ROM timing loop consumes roughly a quarter of its real cycle budget:
+# the MDV poll loop measures 7 emulated cycles per iteration against
+# ~22 on a real 68008 [S: measured on the Minerva read_byt poll].
+# The Minerva md driver is phase-locked to the tape clock, so until
+# the core timing pass the tape clock is scaled by the same factor:
+# the ROM's poll loops then see the same number of pair-times as on
+# hardware (256-iteration first-byte budget ~= 1ms covers ~12 pairs,
+# as designed [C: read.asm "wait for up to 1 ms"]).
+CORE_TIMING_FACTOR = 4       # [S] pending design-spec S6
+PAIR_CYCLES = PAIR_CYCLES_REAL // CORE_TIMING_FACTOR   # 150
+PAIRS_HEADER = 14             # image bytes 0-27
+PAIRS_REC_GAP = 35            # erased gap between header and block (2.8ms)
+PAIRS_BLOCK = 269             # image bytes 28-565
+PAIRS_SECTOR_GAP = 60         # erased sector gap (4.8ms)
+PAIRS_PER_SECTOR = PAIRS_HEADER + PAIRS_REC_GAP + PAIRS_BLOCK \
+    + PAIRS_SECTOR_GAP        # 378
 
 
 def checksum(data, seed=CK_SEED):
@@ -78,7 +116,17 @@ def checksum(data, seed=CK_SEED):
     return (seed + sum(data)) & 0xFFFF
 
 
-def build_sector(number=0, name='mdv1_', data=b'', file_no=0xFD,
+def read_le16(data, off):
+    """Read a little-endian (LSB-first) 16-bit tape word [C]."""
+    return data[off] | (data[off + 1] << 8)
+
+
+def store_le16(data, off, value):
+    data[off] = value & 0xFF
+    data[off + 1] = (value >> 8) & 0xFF
+
+
+def build_sector(number=0, name='mdv1_', data=b'', file_no=ST_FREE,
                  block=0x00, random_id=b'\x12\x34'):
     """Build one fully valid 686-byte sector (tape order position)
     [C: layout + checksum laws above]. Used by tests, mdvtool and the
@@ -102,49 +150,40 @@ def build_sector(number=0, name='mdv1_', data=b'', file_no=0xFD,
     return bytes(sec)
 
 
-def read_le16(data, off):
-    """Read a little-endian (LSB-first) 16-bit tape word [C]."""
-    return data[off] | (data[off + 1] << 8)
-
-
-def store_le16(data, off, value):
-    data[off] = value & 0xFF
-    data[off + 1] = (value >> 8) & 0xFF
-
-
 class MicrodriveCartridge:
-    """One 255-sector cartridge. Image order is physical tape order
-    (sector headers hold scattered numbers; use sector_at() to find a
-    numbered sector) [C]."""
+    """A tape image: 1..255 sectors x 686 bytes, tape order. Standard
+    images are 255 sectors (174,930 bytes); short tapes of any whole
+    sector count are accepted [C: sQLux short-tape law]."""
 
-    def __init__(self, data=None):
+    def __init__(self, data=None, sectors=SECTORS):
         if data is None:
-            self.data = bytearray(IMAGE_BYTES)
+            self.n_sectors = sectors
+            self.data = bytearray(sectors * SECTOR_BYTES)
         else:
             data = bytes(data)
-            if len(data) > MAX_WORDS * 2:
-                raise ValueError('.mdv image too large: %d bytes'
-                                 % len(data))
-            if len(data) != IMAGE_BYTES:
+            if not len(data) % SECTOR_BYTES == 0 \
+                    or not SECTOR_BYTES <= len(data) <= IMAGE_BYTES:
                 raise ValueError(
-                    '.mdv image must be %d bytes, got %d'
-                    % (IMAGE_BYTES, len(data)))
+                    '.mdv image must be n x %d bytes (n=1..%d, full tape '
+                    'is %d), got %d'
+                    % (SECTOR_BYTES, SECTORS, IMAGE_BYTES, len(data)))
+            self.n_sectors = len(data) // SECTOR_BYTES
             self.data = bytearray(data)
 
     # -- sector access ------------------------------------------------
 
     def raw_sector(self, n):
         """memoryview of image position n (tape order)."""
-        if not 0 <= n < SECTORS:
+        if not 0 <= n < self.n_sectors:
             raise IndexError('sector %d out of 0..%d'
-                             % (n, SECTORS - 1))
+                             % (n, self.n_sectors - 1))
         off = n * SECTOR_BYTES
         return memoryview(self.data)[off:off + SECTOR_BYTES]
 
     def sector(self, track, n):
-        """Compatibility shim for the old two-track API: the .mdv
-        image is a single tape loop [C], so `track` is ignored except
-        for the 1..2 range the ZX8302 register model uses."""
+        """Compatibility shim for the old two-track API: the .mdv image
+        is a single tape loop [C], so `track` is accepted for the ZX8302
+        register model but ignored."""
         if not 1 <= track <= 2:
             raise IndexError('track %d out of 1..2' % track)
         return self.raw_sector(n)
@@ -161,7 +200,7 @@ class MicrodriveCartridge:
     def sector_at(self, number):
         """Image index whose header names sector `number`, or None.
         Sector numbers are scattered, so this scans the tape [C]."""
-        for n in range(SECTORS):
+        for n in range(self.n_sectors):
             if self.raw_sector(n)[H_SECTOR] == number:
                 return n
         return None
@@ -179,34 +218,221 @@ class MicrodriveCartridge:
         return read_le16(self.data, n * SECTOR_BYTES + DAT_CK) == want
 
 
-class Microdrive:
-    """One drive. control() receives the 0x18020 write; reads come from
-    read_track(). The real drive is a serial bitstream: this functional
-    model returns bytes from the current sector in order. [S]"""
+# QDOS filesystem structures on an MDV medium [C: Minerva inc/md,
+# dd/mdvop.asm, dd/mdvbu.asm, md/formt.asm]:
+#   - the medium map is 512 bytes of WORDS indexed by sector number:
+#     word[s] = (file_no << 8) | block_no; free = (ST_FREE, 0),
+#     the map sector itself is (ST_MAP, 0)
+#   - file 0 is the DIRECTORY: a chain of 512-byte blocks whose byte
+#     stream is a sequence of 64-byte entries (entry 0 = the
+#     directory's own header, length = total directory size; entry k
+#     = the header of file k) [C: dd/mdvop.asm read_dir/setentry:
+#     file number = directory position / 64]
+#   - a file's block 0 starts with its own 64-byte header
+#   - directory entry layout [C: inc/md]: md_delen long = file length
+#     in BYTES, md_deacs byte, md_detyp byte, md_deinf 2 longs,
+#     md_denam = word length + up to 36 name chars, md_deupd long,
+#     2 words unit/version, md_debkd long (= 64 bytes)
+DIR_ENTRY = 64
+DIR_NAME_OFF = 14                 # length-prefixed name inside an entry
+MAP_DIR_SLOT = 255                # format writes the dir sector tuck here
 
-    def __init__(self, cart=None, name='mdv1_'):
+
+def _dir_entry(length, name='', access=0, typ=0):
+    e = bytearray(DIR_ENTRY)
+    e[0:4] = length.to_bytes(4, 'big')          # md_delen [C]
+    e[4] = access                                # md_deacs
+    e[5] = typ                                   # md_detyp
+    nb = name.encode('ascii')[:36]
+    e[DIR_NAME_OFF] = len(nb) & 0xFF             # md_denam length word
+    e[DIR_NAME_OFF + 2:DIR_NAME_OFF + 2 + len(nb)] = nb
+    return bytes(e)
+
+
+def build_qdos_image(name='testmdv', files=(('prog', b''),),
+                     n_sectors=12, random_id=b'\x12\x34'):
+    """Build a small, fully valid QDOS filesystem image (short tape:
+    n_sectors x 686 bytes) readable by the ROM through the real
+    bitstream path. Sector 0 = map, sector 1 = directory block 0
+    (file 0), sectors 2+ = one block per file (each file <= 448 bytes
+    of content so it fits one block behind its 64-byte header).
+    [C: structures per Minerva inc/md + dd/mdvop.asm + formt.asm]"""
+    if len(name) > 10:
+        raise ValueError('medium name too long')
+    # map: sector 0 = map itself, 1 = directory, 2+ = files [C formt]
+    map_w = [(ST_FREE, 0)] * 256
+    map_w[0] = (ST_MAP, 0)
+    map_w[1] = (0, 0)
+    sectors = {}
+    # directory data: entry 0 = directory itself, then one entry per
+    # file; file numbers are 1..n (entry index = file number) [C]
+    entries = [_dir_entry(DIR_ENTRY * (1 + len(files)))]
+    for i, (fname, content) in enumerate(files):
+        if len(content) > 512 - DIR_ENTRY:
+            raise ValueError('file %r too long for one block' % fname)
+        fno = i + 1
+        sno = 2 + i
+        map_w[sno] = (fno, 0)
+        entries.append(_dir_entry(DIR_ENTRY + len(content), fname))
+        sectors[sno] = (fno, 0, _dir_entry(DIR_ENTRY + len(content),
+                                          fname) + content)
+    sectors[1] = (0, 0, b''.join(entries).ljust(512, b'\x00'))
+    sectors[0] = (ST_MAP, 0, b''.join(
+        bytes(w) for w in map_w)[:512])
+    if n_sectors < len(sectors):
+        raise ValueError('n_sectors too small')
+    img = bytearray()
+    for pos in range(n_sectors):
+        if pos in sectors:
+            fno, blk, data = sectors[pos]
+        else:
+            fno, blk, data = ST_FREE, 0, b'\xAA' * 512   # format filler
+        img += build_sector(number=pos, name=name, data=data,
+                            file_no=fno, block=blk,
+                            random_id=random_id)
+    return bytes(img)
+
+
+def _tape_from_image(cart):
+    """Build the byte-pair tape timeline (left/right track bytes plus
+    erased flags) from a cartridge image [C: MAME microdrv.cpp
+    tape_from_image]. Returns (left, right, erased) bytearrays of
+    n_sectors * PAIRS_PER_SECTOR pairs."""
+    n = cart.n_sectors
+    total = n * PAIRS_PER_SECTOR
+    left = bytearray(total)
+    right = bytearray(total)
+    erased = bytearray(b'\x01') * total          # blank tape = all erased
+    for s in range(n):
+        mv = cart.raw_sector(s)
+        base = s * PAIRS_PER_SECTOR
+        # Unformatted sector (no FF FF header sync): stays fully erased
+        if mv[10] != 0xFF or mv[11] != 0xFF:
+            continue
+        pos = base
+        for i in range(PAIRS_HEADER):            # image bytes 0-27
+            left[pos] = mv[2 * i]
+            right[pos] = mv[2 * i + 1]
+            erased[pos] = 0
+            pos += 1
+        pos += PAIRS_REC_GAP                    # erased inter-record gap
+        # Header-only sector (no FF FF block sync at bytes 38-39)
+        if mv[38] != 0xFF or mv[39] != 0xFF:
+            continue
+        for i in range(PAIRS_BLOCK):            # image bytes 28-565
+            left[pos] = mv[28 + 2 * i]
+            right[pos] = mv[28 + 2 * i + 1]
+            erased[pos] = 0
+            pos += 1
+        # remaining PAIRS_SECTOR_GAP pairs stay erased
+    return left, right, erased
+
+
+class Microdrive:
+    """One drive, modelled at byte-pair level [C: MAME microdrv.cpp +
+    zx8302.cpp; see module docstring for the full law].
+
+    control() receives the 0x18020 write; read_track(1/2) read the
+    0x18022/0x18023 track registers; sync() advances the tape against
+    the CPU cycle count (via cycles_fn, wired by QLMachine); gap_level
+    feeds status b3; on_gap fires on gap rising edges.
+    """
+
+    def __init__(self, cart=None, name='mdv1_', pair_cycles=PAIR_CYCLES):
         self.cart = cart
         self.name = name
+        self.pair_cycles = pair_cycles
         self.motor = 0                  # 1 when this drive is selected
         self.chain = 0x00               # drive-select shift chain [C]
         self._last_sclk = 0
         self.erase = 0
         self.write = 0
-        self.track = 1
-        self.sector = 0
-        self.byte_pos = 0
+        # tape model state
+        self.pair_pos = 0
+        self._phase = 0
+        self._last_cycles = 0
+        self.cycles_fn = None           # set by QLMachine: () -> cpu cycles
+        self.on_gap = None              # set by ZX8302 wiring: rising edge
+        self.gap_level = 1              # gap line idles high [C inc/pc]
+        self._armed = False             # MDSELCK sync hunt armed [C MAME]
+        self._synced = False
+        self._latch = [0x00, 0x00]      # last delivered pair
+        self.rxrd = False               # RX buffer full (status b2)
+        self._build_tape()
 
+    def _build_tape(self):
+        if self.cart is None:
+            n = SECTORS
+            total = n * PAIRS_PER_SECTOR
+            self.tape_left = bytearray(total)
+            self.tape_right = bytearray(total)
+            self.tape_erased = bytearray(b'\x01') * total
+        else:
+            (self.tape_left, self.tape_right,
+             self.tape_erased) = _tape_from_image(self.cart)
+
+    def insert(self, cart):
+        """Swap the cartridge and rebuild the tape timeline."""
+        self.cart = cart
+        self._build_tape()
+        self.pair_pos = 0
+        self._phase = 0
+        self._armed = False
+        self._synced = False
+        self.rxrd = False
+
+    # ------------------------------------------------------------- time
+    def sync(self):
+        """Advance the tape to the current CPU cycle count [C: pair
+        every 80us while the motor runs]. Safe to call any number of
+        times; without cycles_fn (unit tests) use advance()."""
+        if self.cycles_fn is None:
+            return
+        self.advance(self.cycles_fn() - self._last_cycles)
+
+    def advance(self, cycles):
+        """Advance the tape by `cycles` CPU cycles (test/infra hook)."""
+        if self.motor and self.cart is not None and cycles > 0:
+            self._phase += cycles
+            while self._phase >= self.pair_cycles:
+                self._phase -= self.pair_cycles
+                self._step_pair()
+        self._last_cycles += max(cycles, 0)
+
+    def _step_pair(self):
+        i = self.pair_pos
+        erased = self.tape_erased[i]
+        # Gap level: erased pairs present a gap; changes propagate to
+        # the ZX8302 (status b3 + interrupt on the rising edge) [C MAME]
+        if bool(erased) != bool(self.gap_level):
+            self.gap_level = erased
+            if erased and self.on_gap is not None:
+                self.on_gap()
+        if not erased:
+            l = self.tape_left[i]
+            r = self.tape_right[i]
+            if self._armed:
+                # Sync hunt: preamble consumed, delivery starts after
+                # an FF/FF pair [C: MAME MDV_SYNC_SEARCH on FF FF]
+                if l == 0xFF and r == 0xFF:
+                    self._armed = False
+                    self._synced = True
+            elif self._synced:
+                self._latch[0] = l
+                self._latch[1] = r
+                self.rxrd = True
+        self.pair_pos = (self.pair_pos + 1) % len(self.tape_erased)
+
+    # ------------------------------------------------------------- regs
     def control(self, val):
-        """0x18020 write (pc_mctrl) [C: Minerva inc/pc + md/sedes.asm].
+        """0x18020 write (pc_mctrl) [C: Minerva inc/pc + md/sedes.asm;
+        MAME zx8302 mdv_control_w].
 
         Bit layout [C inc/pc]: b3 erase, b2 write, b1 select clock
         (pc..sclk, clocks on the high->low transition), b0 select bit
-        (pc..sel). Drives are daisy-chained: the ROM clocks the select
-        bit along the chain, one position per clock, and a drive's
-        MOTOR RUNS WHILE IT IS SELECTED [C md/sedes.asm + md/slave.asm:
-        md_slavn selects the drive, md_desel's eight zero clocks turn
-        everything off]. Bits 7-4 are unused by the select logic
-        [C inc/pc pc_mctrl].
+        (pc..sel). A write with b1 SET clears the RX buffer and ARMS
+        the preamble sync hunt [C: MAME]; the drive's motor runs
+        while it is selected via the daisy chain [C md/sedes.asm].
         """
         sclk = (val >> 1) & 1
         sel = val & 1
@@ -215,24 +441,32 @@ class Microdrive:
             # bit 0 of the chain is drive 1 (the first clocked position).
             self.chain = ((self.chain << 1) & 0xFF) | sel
         self._last_sclk = sclk
+        if sclk:
+            # MDSELCK high: arm sync search, drop pending RX byte [C MAME]
+            self._armed = True
+            self._synced = False
+            self.rxrd = False
         self.erase = 1 if (val & 0x08) else 0
         self.write = 1 if (val & 0x04) else 0
         self.motor = self.chain & 1     # drive 1 selected -> running
 
     def read_track(self, track):
-        """Next byte from the current sector's byte stream.
-
-        `track` selects the ZX8302 register (1 -> 0x18022, 2 -> 0x18023);
-        the tape is a single loop [C], so the argument is accepted but
-        does not re-seek. [S]
-        """
+        """Read a byte from track register 1 or 2 (0x18022 / 0x18023)
+        [C: MAME mdv_track_r]. Register 1 returns the left byte of the
+        last delivered pair, register 2 the right byte and releases
+        the RX buffer. Reading does not advance the tape: time does."""
+        self.sync()
         if self.cart is None or not self.motor:
             return 0xFF                          # idle line [S]
-        # Index straight into the cartridge: avoids re-slicing the sector.
-        off = self.sector * SECTOR_BYTES + self.byte_pos
-        v = self.cart.data[off]
-        self.byte_pos += 1
-        if self.byte_pos >= SECTOR_BYTES:
-            self.byte_pos = 0
-            self.sector = (self.sector + 1) % SECTORS
+        v = self._latch[track - 1]
+        if track == 2:
+            self.rxrd = False
         return v
+
+    def status_bits(self):
+        """(gap_level, rxrd) for the ZX8302 status register. With no
+        cartridge or the motor off, the read line presents a
+        continuous gap [C: Minerva inc/pc "gap: set normally"]."""
+        if self.cart is None or not self.motor:
+            return 1, False
+        return (1 if self.gap_level else 0), self.rxrd

@@ -38,6 +38,7 @@ class QLMachine:
         # 'not found' rather than hang the 0x18020 select chain].
         from ql.sys.mdv import Microdrive
         self.zx8302.mdv = Microdrive(None)
+        self.zx8302.mdv.cycles_fn = lambda: self.cpu.cycles
         self.keyboard = Keyboard(self.ipc)
         self.contention = contention
         self.frames = 0
@@ -55,6 +56,7 @@ class QLMachine:
         cart = MicrodriveCartridge(data) if not isinstance(
             data, MicrodriveCartridge) else data
         self.zx8302.mdv = Microdrive(cart)
+        self.zx8302.mdv.cycles_fn = lambda: self.cpu.cycles
 
     def detach_mdv(self):
         """Remove the cartridge (drive electronics remain)."""
@@ -103,6 +105,8 @@ class QLMachine:
             self.cpu.run(min(1000, target - self.cpu.cycles))
             if self._trace is not None:
                 self._trace(self.cpu)
+            if self.zx8302.mdv is not None:
+                self.zx8302.mdv.sync()     # tape time + gap interrupts
             self._update_ipl()
         self.frame_irq()
         self.zx8302.advance(budget, CPU_HZ)

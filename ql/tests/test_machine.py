@@ -12,7 +12,8 @@ from ql.sys.keyboard import Keyboard
 from ql.sys.mdv import (MicrodriveCartridge, Microdrive, SECTOR_BYTES,
                         SECTORS, IMAGE_BYTES, HEADER, H_FLAG, H_SECTOR,
                         H_NAME, DATA, DAT_CK, BLK_HEADER, BLK_CK,
-                        checksum, read_le16, store_le16, build_sector)
+                        checksum, read_le16, store_le16, build_sector,
+                        PAIR_CYCLES, PAIRS_PER_SECTOR, ST_MAP, ST_FREE)
 from ql.sys.qlbus import QLMachine, CYCLES_PER_FRAME
 from ql.m68k.core import CPU
 
@@ -605,29 +606,66 @@ class TestMDV(unittest.TestCase):
         self.assertEqual(cart.sector_at(200), 0)
         self.assertIsNone(cart.sector_at(199))
 
-    def test_read_track_stream(self):
-        cart = self._make_sector()                   # sector 0 is valid
-        cart.data[0] = 0xAA                          # preamble byte 0
-        mdv = Microdrive(cart)
+    def test_select_starts_motor_and_arms_sync(self):
         # one select clock (pc.selec = sel+sclk high, then sclk low)
-        # selects drive 1 and starts its motor [C md/sedes.asm]
-        mdv.control(0x03)                   # clock high: select bit in
+        # selects drive 1, starts its motor [C md/sedes.asm] and the
+        # sclk-high write ARMS the FF/FF sync hunt [C: MAME]
+        cart = self._make_sector(number=7, name='mdv1_')
+        mdv = Microdrive(cart)
+        mdv.control(0x03)                   # clock high: arm + select bit
         mdv.control(0x01)                   # clock low: shift in sel=1
         self.assertEqual(mdv.motor, 1)
-        self.assertEqual(mdv.read_track(1), 0xAA)
-        self.assertEqual(mdv.read_track(1), 0x00)
-        self.assertEqual(mdv.read_track(1), 0x00)
+        self.assertTrue(mdv._armed)
 
-    def test_read_track_wraps_whole_tape(self):
-        # Single tape loop: reading past sector 254 returns to 0 [C]
-        cart = MicrodriveCartridge()
+    def test_pair_stream_sync_and_delivery(self):
+        # Byte-pair law [C: MAME microdrv + zx8302]: preamble consumed,
+        # delivery starts after the FF/FF pair; register 1 = left byte,
+        # register 2 = right byte, reading reg 2 clears rxrd.
+        cart = self._make_sector(number=7, name='mdv1_')
         mdv = Microdrive(cart)
         mdv.control(0x03)
         mdv.control(0x01)
-        mdv.sector = SECTORS - 1
-        mdv.byte_pos = SECTOR_BYTES - 1
-        mdv.read_track(1)                             # consume last byte
-        self.assertEqual((mdv.sector, mdv.byte_pos), (0, 0))
+        self.assertEqual(mdv.motor, 1)
+        # run to the sync pair (pairs 0-4 preamble, pair 5 = FF/FF)
+        mdv.advance(PAIR_CYCLES * 6)
+        self.assertFalse(mdv.rxrd)          # nothing delivered before sync
+        mdv.advance(PAIR_CYCLES)            # pair 6: flag + sector number
+        self.assertTrue(mdv.rxrd)
+        self.assertEqual((mdv.read_track(1), mdv.read_track(2)),
+                         (0xFF, 0x07))
+        self.assertFalse(mdv.rxrd)          # reg-2 read released buffer
+        mdv.advance(PAIR_CYCLES)            # pair 7: medium name 1,2
+        self.assertEqual((mdv.read_track(1), mdv.read_track(2)),
+                         (ord('m'), ord('d')))
+
+    def test_gap_level_and_rxrd(self):
+        # The 35-pair inter-record gap and 60-pair sector gap are
+        # erased: gap level high, nothing delivered there [C: MAME]
+        cart = self._make_sector(number=7, name='mdv1_')
+        mdv = Microdrive(cart)
+        gaps = []
+        mdv.on_gap = lambda: gaps.append(mdv.pair_pos)
+        mdv.control(0x03)
+        mdv.control(0x01)
+        mdv.advance(PAIR_CYCLES * PAIRS_PER_SECTOR)   # one full sector
+        self.assertEqual(len(gaps), 2)     # inter-record + sector gap
+        self.assertTrue(mdv.gap_level)      # head back in erased tape
+        mdv.read_track(2)                   # release the RX buffer
+        self.assertFalse(mdv.rxrd)         # no delivery while erased
+        # gap level reaches the ZX8302 status register as b3 [C inc/pc]
+        z = ZX8302()
+        z.mdv = mdv
+        gap, rxrd = z._mdv_status_bits()
+        self.assertEqual((gap, rxrd), (1, 0))
+
+    def test_tape_wraps(self):
+        # Single tape loop: the pair position wraps the whole timeline
+        cart = MicrodriveCartridge(sectors=2)
+        mdv = Microdrive(cart)
+        mdv.control(0x03)
+        mdv.control(0x01)
+        mdv.advance(PAIR_CYCLES * (2 * PAIRS_PER_SECTOR + 13))
+        self.assertEqual(mdv.pair_pos, 13)
 
 
 class TestMDVLoad(unittest.TestCase):
@@ -649,20 +687,22 @@ class TestMDVLoad(unittest.TestCase):
         m.attach_mdv(cart)
         self.assertIs(m.zx8302.mdv.cart, cart)
         # ROM select sequence: md_slavn clocks 1 into the chain
-        # [C: md/sedes.asm]
+        # [C: md/sedes.asm]; the sclk-high write arms the sync hunt
+        mdv = m.zx8302.mdv
         m.zx8302.write_reg(0x20, 0x03)
         m.zx8302.write_reg(0x20, 0x01)
-        self.assertEqual(m.zx8302.mdv.motor, 1)
-        # Drive streams tape-order bytes through the MDV data register
-        # [C: inc/pc pc.mdvs]
-        for i in range(10):                       # 10-byte header preamble
-            self.assertEqual(m.zx8302.read_reg(0x22), 0x00)
-        self.assertEqual(m.zx8302.read_reg(0x22), 0xFF)   # header sync lo
-        self.assertEqual(m.zx8302.read_reg(0x22), 0xFF)   # header sync hi
-        self.assertEqual(m.zx8302.read_reg(0x22), 0xFF)   # header flag
+        self.assertEqual(mdv.motor, 1)
+        self.assertTrue(mdv._armed)
+        # The drive delivers the sector header through the two track
+        # registers, one byte pair per 80us [C: MAME]
+        mdv.advance(PAIR_CYCLES * 6)              # preamble + FF/FF sync
+        mdv.advance(PAIR_CYCLES)                  # flag + sector number
+        self.assertTrue(mdv.rxrd)
         # tape position 0 holds sector (255-0)%255 = 0
-        self.assertEqual(m.zx8302.read_reg(0x22), 0x00)   # sector number
-        self.assertEqual(m.zx8302.read_reg(0x22), ord('t'))  # name 'testmdv'
+        self.assertEqual((m.zx8302.read_reg(0x22),
+                           m.zx8302.read_reg(0x23)), (0xFF, 0x00))
+        # status b3 = gap level (in the header record: signal) [C inc/pc]
+        self.assertEqual(m.zx8302.read_reg(0x20) & 0x08, 0)
 
     def test_detach_mdv(self):
         m = QLMachine()
@@ -719,17 +759,26 @@ class TestMDVLoad(unittest.TestCase):
         self.assertEqual(mdv.read_track(1), 0xFF)
 
     def test_no_cartridge_gap_interrupt(self):
-        # A selected drive with no cartridge latches the gap interrupt
-        # so the ROM's md_serve can fail the open with 'not found'
-        # [C: inc/pc pc..gap/pc.intrg]
+        # A selected drive with no cartridge presents a continuous gap:
+        # the edge fires only through an enabled gap mask, and the
+        # interrupt REGENERATES at acknowledge time while the level
+        # stays high [C: MAME zx8302 gap_w + irq_acknowledge_w] - this
+        # is what lets the ROM's md_serve run and fail the open with
+        # 'not found'.
         zx = ZX8302()
         zx.mdv = Microdrive(None)
         zx.on_irq_change = lambda: None
         zx.write_reg(0x20, 0x03)
         self.assertEqual(zx.irq_pending, 0x00)   # no falling edge yet
-        zx.write_reg(0x20, 0x01)
+        zx.write_reg(0x20, 0x01)                # motor start: gap edge,
+        self.assertEqual(zx.irq_pending, 0x00)   # but mask not enabled
+        zx.write_reg(0x21, 0x20)                # enable gap mask: the
+        self.assertEqual(zx.irq_pending, INT_GAP)   # level regenerates it
+        # acknowledging (clear bit 0) re-triggers while the gap level
+        # is still present [C: MAME]
+        zx.write_reg(0x21, 0x21)
         self.assertEqual(zx.irq_pending, INT_GAP)
-        # clearing via $18021 (writing a SET bit clears that pending)
+        # masking the gap interrupt stops the regeneration
         zx.write_reg(0x21, 0x01)
         self.assertEqual(zx.irq_pending, 0x00)
 
@@ -1049,6 +1098,82 @@ class TestMinervaBootEcho(unittest.TestCase):
         self.assertFalse(m.ipc.sound_on,
                          'bare BEEP did not kill the sound '
                          '(no kiso_cmd reached the 8049)')
+
+
+@unittest.skipUnless(os.environ.get('QL_SLOW_TESTS'),
+                     'slow ROM boot test; set QL_SLOW_TESTS=1')
+@unittest.skipUnless(
+    os.path.exists(os.path.join(os.path.dirname(__file__),
+                                '..', '..', 'roms', 'Minerva_1.98a1.bin')),
+    'Minerva ROM image not present')
+class TestMinervaMDVRead(unittest.TestCase):
+    """Milestone 37: QDOS reads a file from MDV1 through the real
+    bitstream path. The byte-pair tape model [C: MAME microdrv/zx8302,
+    cross-checked against Minerva md/*] drives the ROM's gap server
+    (md_serve/md_sectr/md_read) end to end: map read, directory block
+    slaving, checksum verification."""
+
+    @staticmethod
+    def _r32(m, a):
+        return ((m.bus.read8(a) << 24) | (m.bus.read8(a + 1) << 16) |
+                (m.bus.read8(a + 2) << 8) | m.bus.read8(a + 3))
+
+    def _booted_mdv_machine(self):
+        from ql.sys.mdv import build_qdos_image
+        m = QLMachine()
+        m.zx8302.set_rtc_from_host = lambda: None
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'roms',
+                               'Minerva_1.98a1.bin'), 'rb') as f:
+            m.load_rom(f.read())
+        # A valid 12-sector QDOS medium with one file 'prog' (NOT
+        # 'boot', so sb_start's mdv1_boot open fails not-found and the
+        # machine still reaches the SuperBASIC prompt)
+        m.attach_mdv(build_qdos_image(
+            name='testmdv', files=[('prog', b'hello from mdv1' + b'\x00' *
+                                   80)], n_sectors=12))
+        m.boot()
+        for _ in range(800):
+            m.run_frame()
+        return m
+
+    def test_dir_mdv1_lists_file(self):
+        """DIR mdv1_ opens the medium (gap interrupts -> md_serve ->
+        map read into the physdef), slaves the directory block through
+        the byte-pair stream with checksum verification, and lists the
+        file. Observable: console output captured via font reads."""
+        m = self._booted_mdv_machine()
+
+        sx_base = self._r32(m, 0x2807C)         # sv_chtop [C: inc/sv]
+        font = self._r32(m, sx_base + 0x28)     # sx_f0 [C: inc/sx]
+        orig_read8 = m.bus.read8
+        chars = []
+
+        def spy(addr):
+            if font <= addr < font + 9 * 256:
+                d = addr - font - 2
+                if d >= 0 and d % 9 == 0:
+                    chars.append(chr(d // 9 + 31))
+            return orig_read8(addr)
+
+        m.bus.read8 = spy
+        try:
+            m.type_line('dir mdv1_')
+            m.run(250)          # DIR output + directory read settling
+        finally:
+            m.bus.read8 = orig_read8
+
+        out = []
+        for c in chars:
+            if not out or out[-1] != c:
+                out.append(c)
+        text = ''.join(out)
+        self.assertIn('prog', text,
+                      'DIR did not list the mdv1_ file (console '
+                      'capture was %r)' % text)
+        self.assertIn('testmdv', text,
+                      'DIR did not print the medium name (console '
+                      'capture was %r)' % text)
 
 
 if __name__ == '__main__':

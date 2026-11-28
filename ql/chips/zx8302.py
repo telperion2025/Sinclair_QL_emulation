@@ -63,19 +63,42 @@ class ZX8302:
         self.on_irq_change = None           # callable() set by the machine
 
     # ------------------------------------------------------------- regs
+    def _wire_mdv(self):
+        """Lazily wire the attached Microdrive's gap callback to this
+        chip (attachment sites assign zx8302.mdv directly)."""
+        if self.mdv is not None and self.mdv.on_gap is None:
+            self.mdv.on_gap = self._mdv_gap_irq
+
+    def _mdv_gap_irq(self):
+        """Gap level rising edge: raise the gap interrupt if its mask
+        is enabled [C: MAME zx8302 gap_w trigger condition]."""
+        if self.irq_mask & MASK_GAP:
+            self.raise_irq(INT_GAP)
+
+    def _mdv_status_bits(self):
+        """(gap, rxrd) from the drive, or (1, 0) with no drive [C].
+        Reads advance the tape to the current cycle first: the ROM's
+        read_byt/endgp loops poll this register in tight loops and the
+        pair delivery must progress between polls [C: MAME advances
+        per bit timer tick; our lazy-sync equivalent]."""
+        if self.mdv is None:
+            return 1, 0
+        self._wire_mdv()
+        self.mdv.sync()
+        return self.mdv.status_bits()
+
     def read_reg(self, off):
         if off <= 0x03:                       # RTC 32-bit BE counter read
             return (self.rtc >> (8 * (3 - off))) & 0xFF
         if off == 0x20:                      # status read (pc_ipcrd)
-            # Status b3 (pc..gap): "gap: set normally, or gap is present
-            # on running mdv" [C: Minerva inc/pc]. The gap line idles high;
-            # with no cartridge in a running drive the erase-level read
-            # line means a gap is continuously present, so the bit stays
-            # set. md_endgp (md/endgp.asm) then times out waiting for an
-            # end-of-gap "signal" and the open fails with 'not found',
-            # which is what a real QL does. Bit-level gap/signal
-            # alternation while reading a real cartridge stream is [TBD].
-            st = (self.status & 0x0F) | 0x08
+            # b3 pc..gap "set normally, or gap is present on running
+            # mdv" [C: Minerva inc/pc]: driven by the drive's gap level
+            # (no cartridge / motor off = continuous gap). b2 pc..rxrd
+            # "microdrive read buffer ready" [C inc/pc] = the ZX8302 RX
+            # latch from the byte-pair stream [C: MAME]. b1/b0 come from
+            # the serial/IPC stubs.
+            gap, rxrd = self._mdv_status_bits()
+            st = (self.status & 0x03) | (rxrd << 2) | (gap << 3)
             # b4 SER1 DTR, b5 SER2 CTS: [TBD] wire to a serial port model
             if self.ipc is not None:
                 if self.ipc.comdata:
@@ -85,15 +108,16 @@ class ZX8302:
             return st
         if off == 0x21:                      # interrupt pending (pc_intr)
             return self.irq_pending & 0x1F   # masks are write-only [C MAME]
-        if off == 0x22 and self.mdv is not None:
-            return self.mdv.read_track(1)
+        if off == 0x22:
+            if self.mdv is not None:
+                self._wire_mdv()
+                return self.mdv.read_track(1)
+            return 0
         if off == 0x23:
             if self.mdv is not None:
-                v = self.mdv.read_track(2)
-            else:
-                v = 0
-            self.status &= ~0x04            # reading track 2 clears RX-full
-            return v
+                self._wire_mdv()
+                return self.mdv.read_track(2)
+            return 0
         return 0x00                          # open register [S]
 
     def write_reg(self, off, val):
@@ -139,21 +163,17 @@ class ZX8302:
             return
         if off == 0x20:                      # microdrive control
             if self.mdv is not None:
+                self._wire_mdv()
                 was_running = self.mdv.motor
                 self.mdv.control(val)
-                # No-medium gap interrupt: a running drive with no
-                # cartridge presents a continuous gap on the read line,
-                # so the ZX8302 latches the gap interrupt (pending bit 0,
-                # masked by $18021 bit 5) the moment the motor starts
-                # [C: Minerva inc/pc pc..gap/pc.intrg; md/serve.asm
-                # requires the gap interrupt to run md_serve at all].
-                # Timing is [S]: the real chip re-arms via the driver's
-                # PLL-reset control writes; one interrupt per motor
-                # start is enough for md_serve to fail and report the
-                # drive as empty. Cartridge-present gap behaviour is
-                # [TBD] with the bitstream model.
+                # No-medium gap law: a selected drive with no cartridge
+                # presents a continuous gap, latching the gap interrupt
+                # (pending bit 0, masked by $18021 bit 5) at motor start
+                # [C: Minerva inc/pc pc..gap; MAME microdrv "selected,
+                # no cartridge, gap set"]. Cartridge-present gaps come
+                # from the byte-pair tape model via on_gap [C: MAME].
                 if not was_running and self.mdv.motor and self.mdv.cart is None:
-                    self.raise_irq(INT_GAP)
+                    self._mdv_gap_irq()
             return
         if off == 0x21:                      # interrupt acknowledge
             # bits 7-5 gate transmit/interface/gap; writing a SET bit in
@@ -162,6 +182,12 @@ class ZX8302:
             self.irq_pending &= ~(val & 0x1F)
             if self.on_irq_change is not None:
                 self.on_irq_change()
+            # The gap interrupt REGENERATES as long as the gap level is
+            # present and the mask is enabled - Minerva relies on this
+            # [C: MAME zx8302 irq_acknowledge_w].
+            gap, _rxrd = self._mdv_status_bits()
+            if (self.irq_mask & MASK_GAP) and gap:
+                self.raise_irq(INT_GAP)
             return
         if off == 0x22:                      # transmit data
             self.tx_byte(val)

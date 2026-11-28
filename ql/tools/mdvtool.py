@@ -30,13 +30,20 @@ def main(argv=None):
 
     with open(args.path, 'rb') as f:
         data = f.read()
-    print('%s: %d bytes (expected %d)' % (args.path, len(data), IMAGE_BYTES))
-    if len(data) != IMAGE_BYTES:
-        print('WARNING: size mismatch', file=sys.stderr)
+    if len(data) % SECTOR_BYTES or not 0 < len(data) // SECTOR_BYTES <= SECTORS:
+        print('%s: %d bytes (expected a whole number of %d-byte '
+              'sectors, at most %d)' % (args.path, len(data),
+                                        SECTOR_BYTES, SECTORS),
+              file=sys.stderr)
         return 1
+    print('%s: %d bytes (%d sectors x %d bytes, full image is %d)'
+          % (args.path, len(data), len(data) // SECTOR_BYTES,
+             SECTOR_BYTES, IMAGE_BYTES))
+    if len(data) != IMAGE_BYTES:
+        print('note: short tape (accepted, sQLux short-tape law)')
 
     cart = MicrodriveCartridge(data)
-    for n in range(SECTORS):
+    for n in range(cart.n_sectors):
         mv = cart.raw_sector(n)
         print('pos %3d: sector=%3d name=%-10s data_ck=%s'
               % (n, cart.sector_number(n), cart.medium_name(n),

@@ -101,17 +101,57 @@ FS-rewritten ones). Our drive model must fix these up or report them
 unreadable when milestone 36/37 loads real cartridges; `mdvtool info`
 flags them `data_ck=BAD`.
 
+## Drive model: the byte-pair tape law [C: MAME + Minerva md/*]
+
+The physical tape has two tracks read by two heads; the 686-byte
+sector stream is split into byte pairs (left/right = even/odd image
+bytes). One pair passes the heads every 80us (600 cycles at 7.5MHz,
+40us per byte) [C: MAME `microdrv.cpp`, Minerva `md/read.asm`]. The
+per-sector timeline is 378 pairs [C: MAME]:
+
+- pairs 0-13: image bytes 0-27 (preamble, FF FF sync, 14-byte header,
+  checksum)
+- pairs 14-48: 35-pair erased inter-record gap (2.8ms)
+- pairs 49-317: image bytes 28-565 (block preamble, FF FF, block
+  header + checksum, data preamble, 512 data bytes, checksum)
+- pairs 318-377: 60-pair erased sector gap (4.8ms)
+
+Sync law [C: MAME `zx8302.cpp` MDV_SYNC_SEARCH]: any pc_mctrl write
+with the clock bit (b1) set clears RX and ARMS a sync hunt; the
+consumed preamble is discarded and delivery starts with the pair after
+an (0xFF, 0xFF) pair. Track register 1 (0x18022) reads the left
+byte, register 2 (0x18023) the right; reading register 2 clears
+RX-full. Erased pairs drive the GAP level (status b3) high; a rising
+edge raises the gap interrupt when its mask is enabled, and the
+interrupt REGENERATES at every irq-acknowledge write while the level
+stays high and the mask set ("Minerva relies on this") [C: MAME].
+
+Timing scale [S]: the m68k core charges bus slots only (design-spec
+S6 accuracy pass pending), so ROM timing loops consume about a
+quarter of their real cycle budget (the `read_byt` poll measures 7
+emulated cycles per iteration against ~22 on a 68008). The Minerva
+driver is phase-locked to the tape clock, so the emulator's pair
+clock is scaled by the same factor (`CORE_TIMING_FACTOR = 4` in
+`ql/sys/mdv.py`) until the core models internal cycles; the real
+600-cycle law above stays pinned.
+
 ## Status
 
 - Container model (686 x 255, single tape), header parsing, checksum
   helpers, scattered-number lookup: implemented (`ql/sys/mdv.py`).
+- Byte-pair tape model (sync hunt, gap edges, pair delivery,
+  gap-irq regeneration): implemented (`ql/sys/mdv.py`, wired through
+  `ql/chips/zx8302.py`; status/track reads lazily advance the tape).
 - `QLMachine.attach_mdv(data)` / `detach_mdv()` insert and remove a
-  cartridge at machine level; headless `--mdv` loads a real dump
-  (verified with `ABA245.mdv`). Opt-in test: `QL_MDV_DUMP=<path>`.
-- ROM-level reads (md_serve/md_sectr through the gap server) are the
-  next milestone; with a cartridge attached the gap-interrupt model is
-  still the empty-drive one, so a boot-time mdv1_ open will stall until
-  the cartridge-present gap law is implemented. [TBD]
+  cartridge at machine level; `build_qdos_image()` synthesises a
+  valid QDOS image (map sector 0, directory block, file blocks).
+- ROM-level reads WORK: with a synthesized cartridge attached,
+  Minerva's gap server (md_serve -> md_sectr -> md_read) reads the
+  map and directory through the bitstream path, and
+  `dir mdv1_` lists the files at the prompt (slow test
+  `TestMinervaMDVRead`). Milestone 37 complete.
+- Loading a REAL dump (e.g. `ABA245.mdv`) through the same path is
+  milestone 36/39 territory; the FS-tool caveat above applies.
 - `ql/tools/mdvtool.py` creates and inspects images (per-sector
   header fields + data-checksum validation).
 - Bit-level GAP/preamble timing, erase/write pulses, MDV bitstream
