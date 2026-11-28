@@ -426,6 +426,65 @@ class TestMinervaBootEcho(unittest.TestCase):
         self.assertTrue(ink() - before,
                         'SuperBASIC did not echo typed keys to the screen')
 
+    def test_enter_executes_line(self):
+        """Milestone 28: typing a line then ENTER makes SuperBASIC
+        execute it. Evidence chain: ENTER -> io_edlin dis_entr sets the
+        bit-23 termination flag -> "asl.l #8,d7; bvc.l ed_next" exits
+        only when ASL sets V (core bug 18) -> the scheduler clears
+        job 0's jb_stat ($3F414, suspended in IO.EDLIN) -> SuperBASIC
+        runs and redraws the prompt on a new screen row. [C]"""
+        m = QLMachine()
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'roms',
+                               'Minerva_1.98a1.bin'), 'rb') as f:
+            m.load_rom(f.read())
+        m.boot()
+        for _ in range(800):
+            m.run_frame()
+
+        for ch in 'print 1+1':
+            m.keyboard.key_down(ch)
+            for _ in range(4):
+                m.run_frame()
+            m.keyboard.key_up(ch)
+            for _ in range(4):
+                m.run_frame()
+
+        def screen():
+            return bytes(m.bus.ram[0:0x8000])
+
+        typed = screen()
+        # spy on jb_stat word writes ($3F414): the scheduler writing 0
+        # there is the job-0 wake mark (suspended jobs hold $FFFF).
+        orig_write8 = m.bus.write8
+        wakes = []
+        def spy(addr, val):
+            if addr in (0x3F414, 0x3F415):
+                wakes.append(val)
+            orig_write8(addr, val)
+        m.bus.write8 = spy
+        m.keyboard.key_down('ENTER')
+        for _ in range(4):
+            m.run_frame()
+        m.keyboard.key_up('ENTER')
+        for _ in range(60):
+            m.run_frame()
+        m.bus.write8 = orig_write8
+        self.assertTrue(any(v == 0 for v in wakes),
+                        'job 0 never woke from IO.EDLIN after ENTER')
+        after = screen()
+        self.assertNotEqual(after, typed,
+                            'no screen redraw after ENTER: line not executed')
+        # the redraw must reach rows BELOW the typed line (output/new
+        # prompt row, one 6-pixel character cell lower at least), not
+        # just a cursor blink on the same line.
+        rows_typed = {i // 128 for i, (a, b) in enumerate(zip(typed, after))
+                      if a != b}
+        self.assertTrue(rows_typed, 'no changed rows after ENTER')
+        first = min(rows_typed)
+        self.assertTrue(any(r >= first + 6 for r in rows_typed),
+                        'redraw stayed on the typed row: line not executed')
+
 
 if __name__ == '__main__':
     unittest.main()

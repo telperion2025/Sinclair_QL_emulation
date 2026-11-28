@@ -840,3 +840,56 @@ class TestRotateFlags(unittest.TestCase):
                 clears += 1
         self.assertEqual(cpu.d[6] & 0xFF, 0xFF)   # data unchanged
         self.assertEqual(clears, 1)              # exactly one clear
+
+
+class TestASLOverflowFlag(unittest.TestCase):
+    """Core bug 18: ASL sets V if the MSB is changed at any time during
+    the shift (PRM), it is not always cleared. ROM evidence: Minerva
+    od/conx.asm io_edlin exit test "asl.l #8,d7; bvc.l ed_next" — the
+    dis_entr ENTER-termination flag lives in bit 23 and must set V when
+    it lands in bit 31, else ENTER never terminates a SuperBASIC line."""
+
+    def _run_op(self, opcode, d7):
+        cpu, _ = make_cpu([opcode])
+        cpu.d[7] = d7
+        cpu.step()
+        return cpu
+
+    def test_asl_l8_bit23_lands_in_msb_sets_v(self):
+        # E187 = ASL.L #8,D7: bit 23 -> bit 31: V set, N set
+        cpu = self._run_op(0xE187, 0x00800000)
+        self.assertEqual(cpu.d[7], 0x80000000)
+        self.assertEqual(cpu.v, 1)
+        self.assertEqual(cpu.n, 1)
+
+    def test_asl_l8_low_bits_v_clear(self):
+        # $000000A5 << 8: MSB never changes: V clear
+        cpu = self._run_op(0xE187, 0x000000A5)
+        self.assertEqual(cpu.d[7], 0x0000A500)
+        self.assertEqual(cpu.v, 0)
+
+    def test_asl_l8_all_ones_v_clear(self):
+        # $FFFFFFFF stays negative throughout: V clear
+        cpu = self._run_op(0xE187, 0xFFFFFFFF)
+        self.assertEqual(cpu.d[7], 0xFFFFFF00)
+        self.assertEqual(cpu.v, 0)
+        self.assertEqual(cpu.n, 1)
+
+    def test_asl_l8_bit24_shifted_out_sets_v(self):
+        # $01000000 << 8: MSB changes 0->1->...->0: V set (mid-shift)
+        cpu = self._run_op(0xE187, 0x01000000)
+        self.assertEqual(cpu.d[7], 0x00000000)
+        self.assertEqual(cpu.v, 1)
+        self.assertEqual(cpu.n, 0)
+
+    def test_asl_b1_sign_change_sets_v(self):
+        # E307 = ASL.B #1,D7: $40 -> $80 sign change: V set
+        cpu = self._run_op(0xE307, 0x00000040)
+        self.assertEqual(cpu.d[7] & 0xFF, 0x80)
+        self.assertEqual(cpu.v, 1)
+
+    def test_lsl_l8_v_always_clear(self):
+        # E18F = LSL.L #8,D7 (logical): V always clear even on sign change
+        cpu = self._run_op(0xE18F, 0x00800000)
+        self.assertEqual(cpu.d[7], 0x80000000)
+        self.assertEqual(cpu.v, 0)

@@ -1463,7 +1463,8 @@ class CPU:
         out; for rotates, C copies the wrapped bit and X only follows C
         in the ROX family (ROL/ROR leave X alone - approximated here as
         X:=C, a documented [S] simplification pending S6 timing/flag
-        work). ASx/LSx clear V always.
+        work). LSx/ASR clear V always; ASL sets V if the MSB changed at
+        any time during the shift [C: PRM].
         """
         mask = MASK[size]
         width = mask.bit_length() - 1         # 7 / 15 / 31
@@ -1483,7 +1484,19 @@ class CPU:
             self.c = (val >> (w - count)) & 1 if count <= w else 0
             self.x = self.c
             res &= mask
+            # [C] PRM: ASL sets V if the MSB is CHANGED at any time
+            # during the shift (not always cleared). Minerva od/conx.asm
+            # io_edlin exit test "asl.l #8,d7; bvc.l ed_next" relies on
+            # the dis_entr termination flag (bit 23) landing in bit 31
+            # to set V; without it ENTER never terminates a SuperBASIC
+            # line (core bug 18).
+            msb0 = (val >> width) & 1
             self.v = 0
+            for j in range(1, count + 1):
+                bj = (val >> (width - j)) & 1 if j <= width else 0
+                if bj != msb0:
+                    self.v = 1
+                    break
             self._setnz(res, mask)
             return res
         if name == 'ASR':
