@@ -57,9 +57,13 @@ All facts below are [C] = confirmed against the disassembly source.
 ## IPCOM 1: status byte [C]
 
 `P2.6 | IPCSTAT(#20) & 0xCF` (clears ser1/2-open bits from the copy), plus:
-- bit 0 set if repeat-key pending
+- bit 0 = keyboard interrupt: IPCSTAT b0 (buffer data) OR b3 (held key)
+- bit 1 = IPCSTAT b1, sound still being generated
+- bit 2 = IPCSTAT b2, SCA (SHIFT/CTRL/ALT) state changed while scanning
+- bit 3 = IPCSTAT b3, debounced/held/repeating key flag
 - bit 4 set if SER1 data available, bit 5 if SER2 data available
-Sent back as a byte.
+- bit 6 = raw P2.6 (not connected on a stock QL; normally high)
+Sent back as a byte. Minerva `M/inc/ipcmd` documents these same bits.
 
 ## IPCOM 8: read keyboard [C]
 
@@ -84,8 +88,10 @@ pointer resets to $2C. Overflow (7th key) sets the OVF bit ($38).
 - Repeat: a key held for 5 scan passes gets the repeat-key flag set
   (keyboard-interrupt bit in status); key-press timing feeds the RANDOM
   generator ($27 KBDSEED -> $25/$26).
-- IPCOM 9 keyrow: argument row nibble 0-7 -> drives P1 bit (1 << (row+1)),
-  returns the raw P0 pattern byte.
+- IPCOM 9 keyrow: argument row nibble n (masked with 7) -> drives P1 bit n
+  (`A = 1 << n`, loop count n+1); returns the raw P0 pattern byte. The
+  modifier row is P1 bit 7 (KEYROW row 7), so the emulator's key-number
+  matrix row is `7 - n` [C: firmware $276-$285].
 - **Ctrl-Alt-7 magic**: SCA==3 and key==$3F (col 7 of the last row) pulls
   P2.2 low ("int 5"), disables interrupts, and JMPs to IPCinit (a soft
   reset used by Minerva for NMI/reset handling).

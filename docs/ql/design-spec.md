@@ -47,7 +47,7 @@ The QL (1984) [C]:
 - **Serial**: SER1 and SER2, baud programmable via ZX8302 (75–19200), data routed via IPC; defaults (SER1 9600 [S]) TBD.
 - **Sound**: single piezo buzzer under IPC control: clicks and square-wave beeps only.
 
-Checksum rule (as per TRS-80 house policy): ROM images remain Sinclair copyright, so the repo ships **no ROM binary**, only `roms/ROM_README.md` with load instructions and md5sums; the user supplies `roms/ql_jm.rom` (Minerva/SMSQ/E only if their licences permit redistribution [TBD]).
+ROM policy (updated after S0/S7): ROM images remain their owners' copyright, but development images **may be stored in the repository** under `README.md`'s "ROM and disk-image policy". Minerva 1.98a1 is bundled under its GPL freeware terms (`roms/Minerva_1.98a1.bin`, `roms/ROM_README.md`); the JS/JM/PM/AH images remain unpinned [TBD] and must be supplied by the user where licensing permits. Frontends md5-verify all known images by default.
 
 ---
 
@@ -71,7 +71,7 @@ Byte addressing, big-endian 68008, addresses $00000–$FFFFF [C]:
 ### 4.1 CPU core (`m68k/`)
 
 - Full 68000 ISA: D0–D7, A0–A7, SR (T/S/I/X/N/Z/V/C), USP/SSP. All standard instructions: MOVE family, ADD/CMP/SUB variants, EXG, LEA, PEA, CHK, DIVU/DIVS/MULU/MULS, ABCD/SBCD/NBCD, bit ops, PACK/UNPK, MOVEP, LINK/UNLK, STOP/RESET, RTE/RTS/RTR, TAS, SR/CCR/USP moves, line-A and line-F emulators [C; opcode list pinned to the 68000 PRM in the reference-data pass].
-- Exceptions: reset/vector table fetch, privilege violation, illegal/line-A/line-F, trace, TRAPV, CHK, divide-by-zero, address error on misaligned word/long access [TBD: exact 68008 address-error behaviour], bus error stubs for unmapped space, auto-vectored and externally-vectored interrupts (IPL 0–7 held in a shared register).
+- Exceptions: reset/vector table fetch, privilege violation, illegal/line-A/line-F, trace, TRAPV, CHK, divide-by-zero, address error on misaligned word/long access [C: 68000 PRM 14-byte fault frame, status read bit 4], bus error stubs for unmapped space, auto-vectored and externally-vectored interrupts (IPL 0–7 held in a shared register; IPL7 non-maskable).
 - Interrupts: level-triggered via a shared pending-IPL model; sources in §4.5. Line-A vectors must work: QL software uses them for low-level display calls [C].
 - **Executor style**: the TRS-80 `z80/core.py` house pattern, scaled up: a dispatch table over the full 16-bit opcode word, operand fetches through explicit helper calls so timing cannot drift from the bus model. No threading, no async: single-step determinism.
 - **Timing model**: cycle costs per instruction/addressing-mode from the 68000 tables [S; full timing table is a reference-data item], expressed in 4-cycle bus slots. RAM contention is applied as a systemic factor at the scheduler level (§4.2), not inside the core, keeping the core clock-clean and testable.
@@ -83,7 +83,7 @@ Byte addressing, big-endian 68008, addresses $00000–$FFFFF [C]:
 
 - DRAM as a flat bytearray; refresh irrelevant in emulation.
 - Video: read the 16/32 KB screen area each PAL frame; render to an RGB framebuffer for the frontend (§6.3). Border: QL frames fill the visible area [S: confirm edge behaviour].
-- **Contention**: CPU and video shifter share the DRAM, so the CPU effectively loses a fraction of bus slots per frame. Model as a global contention factor applied to RAM (not ROM/IO) slots, calibration factor injected from config, pinned by benchmark in S6 [TBD exact factor; common lore is the CPU sees roughly 50% of slots during active display].
+- **Contention**: CPU and video shifter share the DRAM, so the CPU effectively loses a fraction of bus slots per frame. Implemented as an optional, deterministic RAM-only (not ROM/IO) wait-state model, display-gated and calibrated by config: `QLMachine(ram_contention=0.5)` [S: exact factor; common lore is the CPU sees roughly 50% of slots during active display]. It defaults off so the original ROM-conformance timing is unchanged.
 - Frame interrupt to the CPU via ZX8302 latching (§4.5), 50 Hz.
 
 ### 4.3 IPC (Intel 8049)
@@ -185,14 +185,14 @@ Dependencies: stdlib only for the emulator core and tests (unittest house style)
 
 ### 6.3 I/O plumbing
 
-- Keyboard: host scancode → QL matrix position; frontend owns host-specific mapping.
+- Keyboard: host scancode → QL matrix position; frontend owns host-specific mapping. Printable keys are held until KEYUP so the IPC sees a real held key; F12/window-close quits and Escape maps to the QL ESC key [S].
 - SER1/SER2 endpoints: loopback, host file, discard, or host PTY (macOS/Linux) for interactive terminal use; baud honoured at the scheduler level.
-- MDV: read-only or read-write image with a write-protect flag; sector-level model (not bit-accurate), with gap-interrupt milestone timing so FORMAT/LOAD retries and checksum errors behave like hardware.
+- MDV: read/write image with erase/write pulses and gap-interrupt timing; the default model is pair-stepped, and `QLMachine(bit_accurate=True)` switches to per-bit dual-track shifters for timing experiments [C/S].
 - Config: argparse CLI plus a minimal JSON config (machine geometry, ROM path, MDV images, speed mode).
 
 ### 6.4 Frontend contract
 
-`frame()` returns an RGB888 buffer (256×256 or 512×256 depending on mode) plus an int16 mono 48 kHz buzzer chunk; frontend consumes those and injects `key(down/up, host-code)`, joystick state. MODE 8 pixels double automatically on host scaling.
+`QLMachine.run_frame()` advances one 50 Hz frame; `zx8301.frame` is the RGB888 buffer (256×256 or 512×256), `QLMachine.audio_chunk` is one 44.1 kHz unsigned 8-bit mono IPC-speaker chunk, and frontends inject `key(down/up, host-code)` plus joystick state. MODE 8 pixels double automatically on host scaling.
 
 ---
 
@@ -213,8 +213,10 @@ Each stage ends with the unittest suite green and committed; ROADMAP.md tracks m
 
 ## 8. Licensing/legal notes
 
-- Emulator code: our repo and licence, matching the Olivetti/TRS-80 repos.
-- QL ROMs: Sinclair copyright; user-supplied, verified by md5; never committed.
+- Emulator code: MIT (`LICENSE`), matching the permissive house convention.
+- QL ROMs: their owners' copyright; development images may be stored under
+  the README policy. Minerva 1.98a1 is GPL freeware and md5-pinned; JS/JM/PM/AH
+  remain user-supplied and unpinned [TBD].
 - Microdrive content: point at freeware/PD archives (Dilwyn Jones' QL pages); no redistribution of protected software.
 
 ---

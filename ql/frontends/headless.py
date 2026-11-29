@@ -9,7 +9,7 @@ import argparse
 import sys
 
 from ql.sys.qlbus import QLMachine
-from ql.sys.rom import load_rom
+from ql.sys.rom import ROMError, load_rom, rom_name
 
 
 def main(argv=None):
@@ -19,16 +19,21 @@ def main(argv=None):
                     help='frames to run (default 50 = 1 second)')
     ap.add_argument('--ppm', help='write a screenshot to this .ppm path')
     ap.add_argument('--mdv', help='.mdv cartridge image to insert')
+    ap.add_argument('--allow-unknown-rom', action='store_true',
+                    help='boot an un-pinned ROM image (MD5 not in KNOWN_ROMS)')
     args = ap.parse_args(argv)
 
     try:
-        data, _ = load_rom(args.rom)      # md5 checked against KNOWN_ROMS later
+        data, md5 = load_rom(args.rom, verify=True,
+                             allow_unknown=args.allow_unknown_rom)
     except OSError as e:
         print('cannot read ROM: %s' % e, file=sys.stderr)
         return 2
-    except Exception as e:
-        print('%s' % e, file=sys.stderr)
+    except ROMError as e:
+        print('ROM verification failed: %s' % e, file=sys.stderr)
         return 2
+    if rom_name(md5) is None:
+        print('warning: using unknown ROM %s' % md5, file=sys.stderr)
 
     m = QLMachine()
     m.load_rom(data)

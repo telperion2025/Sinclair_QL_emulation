@@ -16,6 +16,8 @@ from ql.chips.zx8302 import (ZX8302, INT_FRAME, INT_EXTERNAL, INT_GAP,
 from ql.chips.zx8301 import ZX8301
 from ql.ipc.ipc8049 import IPC8049
 from ql.sys.keyboard import Keyboard
+from ql.sys.contention import BusContention
+from ql.audio.mixer import SAMPLES_PER_FRAME
 
 CPU_HZ = 7_500_000
 FRAME_HZ = 50
@@ -23,13 +25,24 @@ CYCLES_PER_FRAME = CPU_HZ // FRAME_HZ          # 150000 [S] contention: TBD
 
 
 class QLMachine:
-    def __init__(self, contention=1.0):
+    def __init__(self, contention=1.0, ram_contention=0.0,
+                 bit_accurate=False):
         self.zx8302 = ZX8302()
+        self.zx8302.bit_accurate = bit_accurate
+        self.zx8302.cycles_fn = lambda: self.cpu.cycles
         self.zx8302.on_irq_change = self._update_ipl
         self.bus = MemoryMap(self.zx8302)
         self.cpu = CPU(self.bus)
+        self.bus.cpu = self.cpu
         self.zx8301 = ZX8301(self.bus.ram)
+        # ``contention`` scales the frame budget (legacy speed knob);
+        # ``ram_contention`` is the new DRAM wait-state model [S].
+        self.contention = contention
+        self.bus_contention = BusContention(ram_contention, self.zx8301)
+        self.bus.on_ram_access = self.bus_contention.ram_access
         self.ipc = IPC8049(self.zx8302)
+        self.audio = self.ipc.sound     # IPC piezo waveform renderer [C/S]
+        self.audio_chunk = b''          # one 50 Hz frame of 8-bit mono [S]
         self.zx8302.ipc = self.ipc
         self.zx8302.on_vdctrl = self.zx8301.write_ctrl
         # A Microdrive drive is always present, with no cartridge
@@ -37,10 +50,9 @@ class QLMachine:
         # detector exist without a medium; mdv1_ opens must fail with
         # 'not found' rather than hang the 0x18020 select chain].
         from ql.sys.mdv import Microdrive
-        self.zx8302.mdv = Microdrive(None)
+        self.zx8302.mdv = Microdrive(None, bit_accurate=self.zx8302.bit_accurate)
         self.zx8302.mdv.cycles_fn = lambda: self.cpu.cycles
         self.keyboard = Keyboard(self.ipc)
-        self.contention = contention
         self.frames = 0
         self._trace = None
 
@@ -65,13 +77,13 @@ class QLMachine:
             cart = MicrodriveCartridge(data)
         else:
             cart = data
-        self.zx8302.mdv = Microdrive(cart)
+        self.zx8302.mdv = Microdrive(cart, bit_accurate=self.zx8302.bit_accurate)
         self.zx8302.mdv.cycles_fn = lambda: self.cpu.cycles
 
     def detach_mdv(self):
         """Remove the cartridge (drive electronics remain)."""
         from ql.sys.mdv import Microdrive
-        self.zx8302.mdv = Microdrive(None)
+        self.zx8302.mdv = Microdrive(None, bit_accurate=self.zx8302.bit_accurate)
 
     # ------------------------------------------------------------- ROM
     def load_rom(self, data):
@@ -121,7 +133,11 @@ class QLMachine:
         self.frame_irq()
         self.zx8302.advance(budget, CPU_HZ)
         self.ipc.advance()                # 50 Hz keyboard autorepeat tick
+        # The IPC speaker is driven by its own timer, not by the 68008
+        # clock; one frame of samples is rendered here for the frontend.
+        self.audio_chunk = self.audio.render(SAMPLES_PER_FRAME)
         self.frames += 1
+        self.zx8301.next_frame()          # hardware flash phase (MODE 8)
         return self.zx8301.render()
 
     def run(self, frames):

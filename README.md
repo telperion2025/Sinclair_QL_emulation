@@ -8,58 +8,68 @@ serial, sound), and two Microdrive cartridges.
   PyPy supported for full speed).
 - **Platforms**: macOS and Linux only.
 - **Our own emulator**: no wrapping of MAME/qemu/other emulators.
+- **Source licence**: MIT (`LICENSE`). Bundled ROM/disk images keep their
+  own terms (see "ROMs" and "ROM and disk-image policy" below).
 
 ## Status
 
 Spec-first project (house convention: spec before code, [C]/[S]/[TBD]
-confidence marks, never guess past [TBD]). Milestone **M-A (core) is
-complete**: the full 68008 CPU core and the machine layer (memory map,
-ZX8301/ZX8302, IPC keyboard, MDV sector model, headless front-end) are
-implemented with **73 passing unit tests**. **M-B (ROM boot conformance)
-is in progress**: booting the real ROMs from `resources/` has already
-flushed out and fixed five 68008 core decode bugs; PM/AH ROMs now pass
-the QDOS power-on memory test and reach the first QDOS TRAP #1 (I/O).
+confidence marks, never guess past [TBD]). Milestones **M-A through M-E are
+complete**; see `ROADMAP.md` for details and accuracy caveats. The fast suite
+has 240 tests (10 optional/pygame/slow-only skips); the opt-in slow suite runs
+the same binary ROM-conformance scenarios with Minerva 1.98a1.
 
-| Stage | Content | Status |
+| Milestone | Content | Status |
 |---|---|---|
-| S0 | Reference data: close all design-spec [TBD]s | done |
-| M-A | 68008 CPU core + machine layer + tests | done |
-| M-B | ROM boot conformance (ROMs in `resources/`) | in progress |
-| S3 | Screen (MODE 4/8) + IPC keyboard → SuperBASIC prompt | with M-B |
-| S4/S5/S6 | Interrupts/RTC calibration, Microdrive, serial/audio | pending |
-
-See `ROADMAP.md` for the full milestone list.
+| M-A | 68008 CPU core + machine layer | done |
+| M-B | ROM boot conformance + ROM MD5 pinning | done |
+| M-C | pygame frontend + audible IPC buzzer | done |
+| M-D | Microdrive read/write + mdvtool extract/inject | done |
+| M-E | Optional bus contention + bit-accurate clocks | done |
 
 ## Run
 
 ```
-# headless (stdlib only)
-python3 -m ql.frontends.headless --rom resources/minerva197.rom --frames 100 --ppm boot.ppm
+# headless (stdlib only); bundled Minerva ROM is MD5-verified by default
+python3 -m ql.frontends.headless --rom roms/Minerva_1.98a1.bin --frames 100 --ppm boot.ppm
 
-# interactive (optional pygame)
-python3 -m ql.frontends.pygame_fe --rom resources/minerva197.rom
+# interactive (optional pygame); F12 or window-close quits, ESC sends QL ESC
+python3 -m ql.frontends.pygame_fe --rom roms/Minerva_1.98a1.bin --scale 2
+# add --no-audio to skip pygame.mixer, --allow-unknown-rom to boot an unpinned image
 
-# tests (fast suite; no ROM needed, a fake ROM is used for boot smoke tests)
-python3 -m unittest discover -s ql/tests -t .
+# fast tests (stdlib unittest; no ROM binary required)
+python3 -B -m unittest discover -s ql/tests -t .
 
 # ROM conformance suite (Minerva 1.98a1 is bundled in roms/, GPL)
-QL_SLOW_TESTS=1 python3 -m unittest discover -s ql/tests -t .
+QL_SLOW_TESTS=1 python3 -B -m unittest discover -s ql/tests -t .
 ```
+
+Speed/accuracy knobs in `QLMachine`: `ram_contention=0.5` enables the
+display-gated DRAM wait-state model [S], `bit_accurate=True` enables BAUDX4
+IPC link timing and 100 kHz dual-track MDV bit shifters [C/S]. Both default
+off to preserve the original fast calibration.
+
+Pygame controls: F12 or the window close button quits; Escape is the QL ESC
+key; printable keys are held until key-up so the IPC generates autorepeat.
 
 ## Layout
 
 ```
 ql/m68k/core.py       68008 CPU core (all major groups, exceptions, IPL)
 ql/sys/memorymap.py   QL address decode (ROM mirrors, cart, I/O, RAM)
-ql/chips/zx8302.py    RTC, status, interrupt control, IPC/MDV registers
+ql/chips/zx8302.py    RTC, status, interrupt control, IPC/MDV registers,
+                      serial TX, optional bit-clock link/MDV
 ql/chips/zx8301.py    MODE 4 / MODE 8 display shifter + renderer
 ql/ipc/ipc8049.py     functional 8049: keyboard FIFO, 2-wire link, speaker
 ql/sys/keyboard.py    front-end keyboard glue
-ql/sys/mdv.py         microdrive cartridge (sector-level .mdv model)
+ql/sys/mdv.py         microdrive tape/bitstream + erase/write pulses
+ql/sys/serial.py      SER1/SER2 endpoints (loopback/file/stdlib)
+ql/sys/contention.py  optional ZX8301/CPU DRAM contention [S]
+ql/audio/mixer.py     IPC piezo square-wave renderer [C/S]
 ql/sys/qlbus.py       glue + 50 Hz scheduler (150000 cycles/frame)
 ql/frontends/         headless CLI; pygame (soft dependency)
 ql/tools/             mdvtool (cartridge images), tracer
-ql/tests/             73 unit tests, stdlib unittest
+ql/tests/             stdlib unit + slow ROM-conformance tests
 ```
 
 ## Documents
@@ -81,7 +91,8 @@ use rights: Holmgren/Davis); **Minerva is licence-clear worldwide and is the
 recommended ROM for this emulator**, especially outside Europe.
 The fast test suite needs no ROM binaries; **Minerva 1.98a1 (GPL) is bundled
 at `roms/Minerva_1.98a1.bin`**, so the slow ROM conformance suite
-(`QL_SLOW_TESTS=1`) runs from a fresh clone.
+(`QL_SLOW_TESTS=1`) runs from a fresh clone. Frontends verify bundled images
+against pinned MD5s; `--allow-unknown-rom` opts out (failure exits 2).
 
 ## ROM and disk-image policy
 

@@ -53,9 +53,10 @@ Stored on tape **LSB first** (little-endian byte order). [C:
 `ror.w #8` operations reassemble the LSB-first word; verified on 215/215
 used sectors of the real dump.]
 
-The ROM's read path verifies the **data checksum** and the
-**block-header checksum**, but **never the sector-header checksum**
-(`md_sectr` checks only that the flag byte is 0xFF). [C]
+The ROM's read path verifies the **sector-header checksum** inside
+`md_sectr`'s `rblock` call before it inspects the flag byte, and also
+verifies the **block-header checksum** and **data checksum** in
+`md_read` [C: `md/read.asm`].
 
 ## Special file numbers [C: `md/formt.asm`]
 
@@ -95,11 +96,12 @@ emulators (uQLx lineage) do **not** obey the ROM checksum law:
   checksums (e.g. 0x100C = 0x0F0F + 0xFD + 0x00, the st_free FD/00
   record) while bytes 40-41 hold the new file/block pair.
 
-Such images would FAIL the ROM's bitstream read of the block-header
-checksum. On `ABA245.mdv`, 40/255 sectors have bad data checksums (the
-FS-rewritten ones). Our drive model must fix these up or report them
-unreadable when milestone 36/37 loads real cartridges; `mdvtool info`
-flags them `data_ck=BAD`.
+Such images FAIL the ROM's bitstream reads: all 215 structured headers
+use the 0x0FFA seed, so `md_sectr` rejects them, and rewritten sectors
+keep format-time block-header checksums. On `ABA245.mdv`, 40/255
+sectors are blank tail. `repair_image()` normalises all three checksums
+(header, block header and data) on load; `mdvtool info` flags the raw
+values as `hdr_ck=BAD` / `blk_ck=BAD` / `data_ck=BAD`.
 
 ## Drive model: the byte-pair tape law [C: MAME + Minerva md/*]
 
@@ -126,8 +128,8 @@ edge raises the gap interrupt when its mask is enabled, and the
 interrupt REGENERATES at every irq-acknowledge write while the level
 stays high and the mask set ("Minerva relies on this") [C: MAME].
 
-Timing scale [S]: the m68k core charges bus slots only (design-spec
-S6 accuracy pass pending), so ROM timing loops consume about a
+Timing scale [S]: the m68k core charges bus slots only (the optional
+M-E accuracy knobs are off by default), so ROM timing loops consume about a
 quarter of their real cycle budget (the `read_byt` poll measures 7
 emulated cycles per iteration against ~22 on a 68008). The Minerva
 driver is phase-locked to the tape clock, so the emulator's pair
@@ -178,25 +180,28 @@ prints after the wait, nothing typed).
   dd_mdvop directory search -> ut_cstr name match) and the boot
   file's command lines execute (slow test
   `test_boot_file_executes`).
-- Loading a REAL dump (milestone 39, machine level DONE): the bundled
+- Loading a REAL dump (milestone 39, DONE): the bundled
   `resources/mdv/ABA245.mdv` (medium ABA_2.45, md5
   e87917e2b7d5a645335b01de389ed316, provenance in
   `resources/mdv/README.md`) loads via `QLMachine.attach_mdv()`.
   `repair_image()` (ql/sys/mdv.py) normalises FS-tool dumps on attach
-  (default `repair=True`): rewrites block-header/data checksums to the
-  ROM law and formats the blank tail (positions without a header sync,
-  which a real FORMAT never leaves) as free sectors carrying the
-  medium's own name+random id [C: md/serve.asm chk_med compares both],
-  assigned the unused sector numbers. After repair all 255 sectors are
-  ROM-valid. ROM-level DIR/LOAD of the full real dump is DEFERRED to
-  milestone 40+ (ROADMAP M-D): at 6000 frames the ROM still does not
-  settle on the 255-sector image, though the tape model syncs all 255
-  sectors - the gap is the serve's sector-accept logic, not the
-  bitstream layer.
-- `ql/tools/mdvtool.py` creates and inspects images (per-sector
-  header fields + data-checksum validation).
-- Bit-level GAP/preamble timing, erase/write pulses, MDV bitstream
-  conformance: [TBD] (milestones 40+).
+  (default `repair=True`): rewrites the 0x0FFA sector-header seed and
+  the block-header/data checksums to the ROM law, and formats the blank
+  tail (positions without a header sync, which a real FORMAT never
+  leaves) as free sectors carrying the medium's own name+random id
+  [C: md/serve.asm chk_med compares both], assigned the unused sector
+  numbers. After repair all 255 sectors are ROM-valid, and the slow
+  ROM-level test `TestMinervaMDVRead.test_dir_real_dump_lists_files`
+  lists `ABA_2.45`, `clone` and `Abacus` from the real cartridge.
+  ROM-level SAVE/FORMAT is still not exercised by the suite [TBD].
+- `ql/tools/mdvtool.py` creates, inspects and repairs images and now
+  extracts/injects sectors (logical or physical addressing, data-only
+  or raw 686-byte payloads; inject rewrites the data checksum).
+- Erase/write pulses commit byte pairs to the tape timeline and raw
+  image, draining the ZX8302 TX buffer and firing the TX IRQ
+  [C: MAME microdrv.cpp bit_timer]. The opt-in `bit_accurate=True`
+  machine mode models one 100 kHz tick per dual-track bit and feeds
+  the ZX8302 shifters [C/S: phase calibration is an approximation].
 
 ## Related
 

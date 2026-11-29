@@ -21,6 +21,9 @@ Machine model (8049 as used in the QL IPC):
     and requests the timer interrupt (vector $007) if EN TCNTI.
   - External INT (vector $003) if EN I, active low, edge latched.
   - No interrupt nesting; RETR re-arms (ISRs must end in RETR).
+    External INT has priority over timer overflow [C: MAME mcs48.cpp];
+    an overflow while interrupts are disabled sets TF for JTF but is
+    not latched as a future IRQ.
   - IN A,Pp ANDs the pins with the port latch (quasi-bidirectional
     open-drain read-back); ANL/ORL Pp,#n read-modify-write the latch.
 
@@ -53,6 +56,7 @@ class MCS48:
         self.timer_mode = 0      # 0 stopped, 1 timer (cycle/32), 2 counter
         self.timer_prescale = 0
         self.tf = 0
+        self.timer_pending = 0   # overflow latched only while EN TCNTI [C: MAME]
         self.en_i = 0
         self.en_tcnti = 0
         self.int_pending = 0     # ext INT edge latched
@@ -147,35 +151,50 @@ class MCS48:
 
     # --- timer / interrupts -------------------------------------------
     def _tick_timer(self, cycles):
+        """Advance the timer/counter by the cycles just burned [C: MAME].
+
+        Timer mode accumulates ALL instruction cycles through the /32
+        prescaler; counter mode samples T1 once per cycle so a falling
+        edge between two instructions is never missed. The old core
+        ticked a fixed one cycle per instruction, which made the 8049
+        timer (and therefore the speaker/baud generator) ~1.5x too slow.
+        """
         if self.timer_mode == 1:
             self.timer_prescale += cycles
             while self.timer_prescale >= 32:
                 self.timer_prescale -= 32
                 self._tinc()
         elif self.timer_mode == 2:
-            lvl = self.t1_level()
-            if self._t1_last == 1 and lvl == 0:
-                self._tinc()
-            self._t1_last = lvl
+            for _ in range(cycles):
+                lvl = self.t1_level() & 1
+                if self._t1_last == 1 and lvl == 0:
+                    self._tinc()
+                self._t1_last = lvl
 
     def _tinc(self):
         self.t = (self.t + 1) & 0xFF
         if self.t == 0:
             self.tf = 1
+            # [C: MAME] an overflow with interrupts disabled is visible
+            # to JTF but is NOT latched as an interrupt request.
+            if self.en_tcnti:
+                self.timer_pending = 1
 
     def _poll_interrupts(self):
         if self.int_level() == 0:
             self.int_pending = 1
         if self.in_isr:
             return False
-        if self.en_tcnti and self.tf:
-            self.in_isr = 1
-            self._vector(0x007)
-            return True
+        # [C: MAME] external INT has priority over timer overflow.
         if self.en_i and self.int_pending:
             self.int_pending = 0
             self.in_isr = 1
             self._vector(0x003)
+            return True
+        if self.en_tcnti and self.timer_pending:
+            self.timer_pending = 0
+            self.in_isr = 1
+            self._vector(0x007)
             return True
         return False
 
@@ -202,8 +221,8 @@ class MCS48:
         """Execute one instruction; returns its cycle count (1 or 2)."""
         if self._poll_interrupts():
             self.cycles += 2
+            self._tick_timer(2)      # interrupt acknowledgement burns cycles
             return 2
-        self._tick_timer(1)
         op = self._fetch()
         cyc = 1
         hi, lo = op >> 4, op & 0x0F
@@ -294,6 +313,7 @@ class MCS48:
             elif op == 0x45:                              # STRT CNT
                 self.timer_mode = 2
                 self.timer_prescale = 0
+                self._t1_last = self.t1_level() & 1      # [C: MAME]
             elif op == 0x47:                              # SWAP A
                 self.a = (self.a >> 4) | (self.a << 4) & 0xFF
             elif lo >= 8:                                 # ORL A,Rr
@@ -401,7 +421,9 @@ class MCS48:
             if op == 0xC5:                                # SEL RB0
                 self._psw_set(4, 0)
             elif op == 0xC7:                              # MOV A,PSW
-                self.a = self.psw | 0x08
+                # [C: MAME] bit 3 always reads 1; F1 is a separate flag
+                # and is NOT returned here.
+                self.a = (self.psw | 0x08) & 0xFF
             elif lo >= 8:                                 # DEC Rr
                 self.set_r(r, self.r(r) - 1)
         elif hi == 0xD:
@@ -413,8 +435,11 @@ class MCS48:
             elif op == 0xD5:                              # SEL RB1
                 self._psw_set(4, 1)
             elif op == 0xD7:                              # MOV PSW,A
-                self.psw = self.a & 0xF8
-                self.f1 = (self.a >> 3) & 1  # b3 maps to F1 on real silicon
+                # [C: MAME mcs48.cpp mov_psw_a] A7-4 -> flags, A2-0 -> SP;
+                # bit 3 is forced 0 internally (it reads as 1 via MOV A,PSW)
+                # and F1 is untouched. The old code zeroed SP and loaded
+                # F1 from A3, corrupting both on firmware RETR paths.
+                self.psw = self.a & ~0x08
             elif lo >= 8:                                 # XRL A,Rr
                 self.a ^= self.r(r)
         elif hi == 0xE:
@@ -482,6 +507,7 @@ class MCS48:
                 self.pc = (self.pc & 0x700) | a8
 
         self.cycles += cyc
+        self._tick_timer(cyc)        # actual instruction length, not 1
         return cyc
 
     def run(self, n):

@@ -53,16 +53,15 @@ downloads, so fetch it with a browser.
 python3 -m ql.frontends.headless --rom roms/ql_jm.rom --frames 100 --ppm boot.ppm
 ```
 
-## MD5 verification [TBD]
+## MD5 verification [C]
 
-`ql/sys/rom.py` verifies the image against a known MD5. Run
-`md5sum roms/ql_jm.rom` and record the hash here:
+`ql/sys/rom.py` verifies images against `KNOWN_ROMS`; the headless and
+pygame frontends do this by default and exit with status 2 on an unknown
+hash. `--allow-unknown-rom` opts out for development. Known images:
 
-- JM ROM: `________________` (expected md5)
-- JS ROM: `________________` (expected md5)
-- Minerva 1.98a1: `42b8fbd18b0efe5b6c6072929887b053` (bundled above)
-
-Once supplied, they get pinned in `KNOWN_ROMS` and enforced on load.
+- Minerva 1.98a1 (bundled): `42b8fbd18b0efe5b6c6072929887b053`
+- JM ROM: `[TBD]` (not bundled; supply and pin before use)
+- JS ROM: `[TBD]` (not bundled; supply and pin before use)
 
 ## Related resources on the same site [C]
 

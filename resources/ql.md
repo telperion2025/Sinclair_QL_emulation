@@ -29,5 +29,8 @@ Primary sources for the S0 reference-data pass. Every closed [TBD] in
 
 ## Licence notes
 
-- QL ROMs remain copyright Sinclair Research: user-supplied, md5-verified, never committed.
-- Minerva / SMSQ/E redistribution terms to be verified before documenting any inclusion path.
+- QL ROMs remain their owners' copyright; the README permits development-only
+  storage and the frontends md5-verify pinned images by default.
+- Minerva 1.98a1 is GPL freeware and bundled (`roms/Minerva_1.98a1.bin`);
+  SMSQ/E redistribution terms remain [TBD] before any inclusion path.
+- Emulator source code is MIT (`LICENSE`).

@@ -289,5 +289,65 @@ class TestFirmware(unittest.TestCase):
         self.assertEqual(c.p2 & 0x02, 0x00)
         self.assertEqual(c.p2 & 0x80, 0x80)
 
+class TestMCS48Correctness(unittest.TestCase):
+    """Regressions for MCS-48 semantics fixed in the review pass."""
+
+    def test_mov_psw_a_loads_sp_and_keeps_f1(self):
+        # [C: MAME mov_psw_a] A7-4 -> flags, A2-0 -> SP; F1 is a
+        # separate flag and bit 3 always reads 1 via MOV A,PSW.
+        c = cpu_with(0x23, 0x05,          # MOV A,#$05
+                     0xD7,                # MOV PSW,A
+                     0xC7,                # MOV A,PSW
+                     0x00)
+        c.f1 = 1
+        c.run(3)
+        self.assertEqual(c.sp, 5)
+        self.assertEqual(c.f1, 1)          # old code copied A3 into F1
+        self.assertEqual(c.a & 0x08, 0x08)  # b3 reads as 1
+
+    def test_timer_counts_real_instruction_cycles(self):
+        # 16 two-byte instructions = 32 cycles = one timer tick. The
+        # old core ticked one cycle per instruction and saw only 16.
+        prog = [0x55]                      # STRT T
+        prog += [0x23, 0x00] * 16          # MOV A,#0 (2 cycles each)
+        c = cpu_with(*prog)
+        c.run(17)
+        self.assertEqual(c.t, 1)
+        self.assertEqual(c.timer_prescale, 1)
+
+    def test_counter_catches_short_t1_pulse(self):
+        # Counter mode samples T1 once per CYCLE, not once per instruction.
+        calls = [0]
+
+        def t1():
+            calls[0] += 1
+            return 0 if calls[0] == 2 else 1
+
+        c = cpu_with(0x45, 0x23, 0x00, 0x00, t1_level=t1)  # STRT CNT
+        c.t = 0xFF
+        c.run(2)
+        self.assertEqual(c.tf, 1)          # falling edge seen mid-instruction
+
+    def test_external_int_priority(self):
+        c = cpu_with(0x00, 0x00, int_level=lambda: 0)
+        c.en_i = 1
+        c.en_tcnti = 1
+        c.timer_pending = 1                # both interrupts pending
+        c.step()
+        self.assertEqual(c.pc, 0x003)      # external INT wins
+        self.assertEqual(c.timer_pending, 1)
+
+    def test_overflow_with_irqs_disabled_is_not_latched(self):
+        c = cpu_with(0x00)
+        c.timer_mode = 1
+        c.t = 0xFF
+        c._tick_timer(32)
+        self.assertEqual(c.tf, 1)          # JTF can still see it
+        self.assertEqual(c.timer_pending, 0)
+        c.en_tcnti = 1
+        c.step()
+        self.assertEqual(c.pc, 1)          # no spurious ISR
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,8 +1,17 @@
-"""ROM loader. The QDOS ROM is user-supplied and NEVER committed. [C]
+"""ROM loading and MD5 verification.
 
-Accepted file: 16KB (0x4000 bytes). The JS/JM ROM images have a known
-MD5; we verify against the expected hash and refuse anything else, so
-the emulator never runs on a guessed or corrupt image.
+QL ROM images are 0x4000 bytes (16KB), or 0xC000 bytes for full-region
+preservation dumps; the reconstructed IPC 8049 firmware is a pinned
+0x800-byte image. Images whose MD5 is listed in KNOWN_ROMS are accepted
+automatically. Any other digest is rejected with ROMError unless the
+caller explicitly opts out: load_rom(..., allow_unknown=True) /
+verify_rom(..., allow_unknown=True), or --allow-unknown-rom on the CLI.
+That opt-out exists for un-pinned/experimental dumps in resources/.
+
+load_rom(path, expected_md5=None) keeps its original contract: read the
+file, validate the size, and compare only an explicitly supplied MD5.
+Pass verify=True (as both frontends do) to check the image against
+KNOWN_ROMS, or call verify_rom(data) directly for bytes already in memory.
 """
 
 import hashlib
@@ -33,12 +42,62 @@ class ROMError(Exception):
     pass
 
 
-def load_rom(path, expected_md5=None):
+def md5_hex(data):
+    """Return the MD5 hex digest of *data*."""
+    return hashlib.md5(data).hexdigest()
+
+
+def rom_name(md5):
+    """Return the KNOWN_ROMS label for *md5*, or None if it is unknown."""
+    for name, digest in KNOWN_ROMS.items():
+        if digest == md5:
+            return name
+    return None
+
+
+def _check_size(data):
+    """Validate ROM image length (the pinned 0x800 IPC dump is exempt)."""
+    if len(data) in (ROM_SIZE, ROM_REGION):
+        return
+    if md5_hex(data) == KNOWN_ROMS.get('IPC 8049'):
+        return
+    raise ROMError('ROM must be 0x4000 or 0xC000 bytes, got 0x%x' % len(data))
+
+
+def verify_rom(data, expected_md5=None, allow_unknown=False):
+    """Verify a ROM image against KNOWN_ROMS and return its MD5 digest.
+
+    *expected_md5*, when given, must also match exactly (this preserves
+    the old caller-supplied-hash check). A digest absent from KNOWN_ROMS
+    raises ROMError unless *allow_unknown* is True. Image size is checked
+    here as well so callers with in-memory bytes get the same validation
+    as load_rom().
+    """
+    _check_size(data)
+    md5 = md5_hex(data)
+    if expected_md5 and md5 != expected_md5:
+        raise ROMError('ROM MD5 mismatch: got %s, expected %s'
+                       % (md5, expected_md5))
+    if rom_name(md5) is None and not allow_unknown:
+        raise ROMError('unknown ROM MD5 %s (not in KNOWN_ROMS; '
+                       'use --allow-unknown-rom to try it anyway)' % md5)
+    return md5
+
+
+def load_rom(path, expected_md5=None, verify=False, allow_unknown=False):
+    """Read *path* and return (data, md5).
+
+    Backwards compatible with load_rom(path, expected_md5). With
+    verify=True the digest is also checked against KNOWN_ROMS; set
+    allow_unknown=True to accept an experimental image instead of raising.
+    """
     with open(path, 'rb') as f:
         data = f.read()
-    if len(data) not in (ROM_SIZE, ROM_REGION):
-        raise ROMError('ROM must be 0x4000 or 0xC000 bytes, got 0x%x' % len(data))
-    md5 = hashlib.md5(data).hexdigest()
+    md5 = md5_hex(data)
+    _check_size(data)
     if expected_md5 and md5 != expected_md5:
-        raise ROMError('ROM MD5 mismatch: got %s' % md5)
+        raise ROMError('ROM MD5 mismatch: got %s, expected %s'
+                       % (md5, expected_md5))
+    if verify:
+        verify_rom(data, allow_unknown=allow_unknown)
     return data, md5

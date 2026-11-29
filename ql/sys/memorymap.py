@@ -48,6 +48,8 @@ class MemoryMap:
         self.ram = bytearray(RAM_SIZE)
         self.zx8302 = zx8302
         self.rom_loaded = False
+        self.on_ram_access = None            # ZX8301 contention hook [S]
+        self.cpu = None                      # set by QLMachine for wait states
 
     def load_rom(self, data):
         if len(data) not in (ROM_SIZE, ROM_REGION):
@@ -78,6 +80,8 @@ class MemoryMap:
         if addr < RAM_BASE:
             return self._rom_at(addr)             # ROM mirror 0x1C000-0x1FFFF
         if addr < RAM_BASE + RAM_SIZE:
+            if self.on_ram_access is not None and self.cpu is not None:
+                self.on_ram_access(self.cpu)
             return self.ram[addr - RAM_BASE]
         return 0x00                           # open bus
 
@@ -94,4 +98,6 @@ class MemoryMap:
             self.zx8302.write_reg(addr & (IO_SIZE - 1), val)
             return
         if addr < RAM_BASE + RAM_SIZE:
+            if self.on_ram_access is not None and self.cpu is not None:
+                self.on_ram_access(self.cpu)
             self.ram[addr - RAM_BASE] = val

@@ -46,8 +46,9 @@ md/formt.asm; see docs/ql/mdv-format.md for the full table].
 
 Checksum law [C: md/write.asm wdcs + md/read.asm]: checksum =
 0x0F0F + sum(bytes) (16-bit), stored LSB first. The ROM verifies the
-data checksum and block-header checksum but never the sector-header
-checksum (md_sectr checks only the flag byte 0xFF) [C].
+sector-header checksum inside `rblock`, then md_sectr checks the flag
+byte 0xFF; data and block-header checksums are verified the same way
+[C: md/read.asm rblock/rvcomm].
 
 FS-tool image caveat [S, empirical]: some archive images carry a
 0x0FFA header-checksum law and format-time block-header checksums on
@@ -137,12 +138,11 @@ def repair_image(data):
        the scattered-number map stays consistent. Without this the
        tape model presents one long erased gap (up to 40 x 378 pairs)
        that the ROM's sector search cannot cross within its timeout.
-    2. Block-header and data checksums of all structured sectors are
-       rewritten to the ROM law (seed 0x0F0F, LSB first) [C:
-       md/read.asm]; FS-tool images keep format-time block-header
-       checksums on rewritten sectors and would fail the ROM's
-       bitstream read. The sector-header checksum is left untouched
-       (the ROM never verifies it).
+    2. Sector-header, block-header and data checksums of all
+       structured sectors are rewritten to the ROM law (seed 0x0F0F,
+       LSB first) [C: md/read.asm rblock]. FS-tool images use a 0x0FFA
+       header seed and keep format-time block-header checksums on
+       rewritten sectors; both fail the ROM's bitstream read.
 
     Returns (bytes, n_sectors_touched). Idempotent on images that
     already obey the ROM law."""
@@ -178,6 +178,10 @@ def repair_image(data):
         off = p * SECTOR_BYTES
         if data[off + HDR_SYNC] != 0xFF or data[off + HDR_SYNC + 1] != 0xFF:
             continue                      # still unformatted: fully erased
+        # md_sectr reads the 14-byte header through rblock, which verifies
+        # its checksum before the 0xFF flag is even inspected [C].
+        store_le16(data, off + HDR_CK,
+                   checksum(data[off + HEADER:off + HDR_CK]))
         if data[off + BLK_SYNC] == 0xFF and data[off + BLK_SYNC + 1] == 0xFF:
             store_le16(data, off + BLK_CK,
                        checksum(data[off + BLK_HEADER:off + BLK_CK]))
@@ -270,6 +274,16 @@ class MicrodriveCartridge:
         """The 512 data bytes of image position n."""
         mv = self.raw_sector(n)
         return bytes(mv[DATA:DATA + 512])
+
+    def hdr_ck_ok(self, n):
+        """True if position n's sector-header checksum matches the ROM's
+        law 0x0F0F + sum(header) [C: md/read.asm rblock]. Unformatted
+        sectors have no header and are reported invalid."""
+        mv = self.raw_sector(n)
+        if mv[H_FLAG] != 0xFF:
+            return False
+        want = checksum(mv[HEADER:HDR_CK])
+        return read_le16(self.data, n * SECTOR_BYTES + HDR_CK) == want
 
     def data_ck_ok(self, n):
         """True if position n's data checksum matches the ROM's law
@@ -409,21 +423,29 @@ class Microdrive:
     feeds status b3; on_gap fires on gap rising edges.
     """
 
-    def __init__(self, cart=None, name='mdv1_', pair_cycles=PAIR_CYCLES):
+    def __init__(self, cart=None, name='mdv1_', pair_cycles=PAIR_CYCLES,
+                 bit_accurate=False):
         self.cart = cart
         self.name = name
         self.pair_cycles = pair_cycles
+        self.bit_accurate = bit_accurate
         self.motor = 0                  # 1 when this drive is selected
         self.chain = 0x00               # drive-select shift chain [C]
         self._last_sclk = 0
         self.erase = 0
         self.write = 0
+        self.tx_pairs = []              # byte pairs from the ZX8302 TX buffer
+        self.dirty = False              # image changed by a write pulse [C]
+        self.on_write = None            # callback when a pair is consumed
         # tape model state
         self.pair_pos = 0
         self._phase = 0
         self._last_cycles = 0
         self.cycles_fn = None           # set by QLMachine: () -> cpu cycles
         self.on_gap = None              # set by ZX8302 wiring: rising edge
+        self.on_bits = None             # bit-accurate track callbacks [C]
+        self._bit_index = 0             # next bit (MSB first) of the pair
+        self._bit_pair = (0x00, 0x00)   # pair currently under the heads
         self.gap_level = 1              # gap line idles high [C inc/pc]
         self._armed = False             # MDSELCK sync hunt armed [C MAME]
         self._synced = False
@@ -451,6 +473,8 @@ class Microdrive:
         self._armed = False
         self._synced = False
         self.rxrd = False
+        self.tx_pairs = []
+        self.dirty = False
 
     # ------------------------------------------------------------- time
     def sync(self):
@@ -465,33 +489,136 @@ class Microdrive:
         """Advance the tape by `cycles` CPU cycles (test/infra hook)."""
         if self.motor and self.cart is not None and cycles > 0:
             self._phase += cycles
-            while self._phase >= self.pair_cycles:
-                self._phase -= self.pair_cycles
-                self._step_pair()
+            if self.bit_accurate:
+                # Two tracks shift one bit per 100 kHz tick; eight ticks
+                # deliver one byte pair [C: MAME microdrv.cpp bit_timer].
+                bit_cycles = self.pair_cycles / 8.0
+                while self._phase >= bit_cycles:
+                    self._phase -= bit_cycles
+                    self._step_bit()
+            else:
+                while self._phase >= self.pair_cycles:
+                    self._phase -= self.pair_cycles
+                    self._step_pair()
         self._last_cycles += max(cycles, 0)
+
+    def _step_bit(self):
+        """One 100 kHz bit tick on both tracks [C: MAME bit_timer]."""
+        i = self.pair_pos
+        shift = 7 - self._bit_index
+        off = self._image_offset(i)
+        if self.write:
+            if self._bit_index == 0:
+                self._bit_pair = (self.tx_pairs.pop(0)
+                                  if self.tx_pairs else (0x00, 0x00))
+            lbit = (self._bit_pair[0] >> shift) & 1
+            rbit = (self._bit_pair[1] >> shift) & 1
+            self.tape_erased[i] = 0
+            if off is not None:
+                self.cart.data[off] = (self.cart.data[off]
+                                       & ~(1 << shift)) | (lbit << shift)
+                self.cart.data[off + 1] = (self.cart.data[off + 1]
+                                           & ~(1 << shift)) | (rbit << shift)
+            self.dirty = True
+        elif self.erase:
+            lbit = rbit = 0
+            self.tape_erased[i] = 1
+            self.gap_level = 1
+            if off is not None:
+                self.cart.data[off] &= ~(1 << shift)
+                self.cart.data[off + 1] &= ~(1 << shift)
+            self.dirty = True
+        else:
+            erased = self.tape_erased[i]
+            self.gap_level = erased
+            lbit = (self.tape_left[i] >> shift) & 1
+            rbit = (self.tape_right[i] >> shift) & 1
+            if self.on_bits is not None:
+                self.on_bits(erased, lbit, rbit)
+
+        self._bit_index += 1
+        if self._bit_index >= 8:
+            self._bit_index = 0
+            if self.write:
+                # `_image_offset` may be None in an erased gap; the tape
+                # timeline still needs the new pair for readback.
+                self.tape_left[i] = self._bit_pair[0]
+                self.tape_right[i] = self._bit_pair[1]
+                if self.on_write is not None:
+                    self.on_write()
+            self.pair_pos = (self.pair_pos + 1) % len(self.tape_erased)
+
+    def _image_offset(self, pair_index):
+        """Map a tape pair index to its image byte offset, or None for
+        the erased inter-record/sector gaps [C: MAME tape_to_image]."""
+        if self.cart is None:
+            return None
+        sec, pos = divmod(pair_index, PAIRS_PER_SECTOR)
+        off = sec * SECTOR_BYTES
+        if pos < PAIRS_HEADER:
+            return off + 2 * pos
+        if PAIRS_HEADER + PAIRS_REC_GAP <= pos < \
+                PAIRS_HEADER + PAIRS_REC_GAP + PAIRS_BLOCK:
+            return off + 28 + 2 * (pos - PAIRS_HEADER - PAIRS_REC_GAP)
+        return None                      # erased gap: no image bytes [C]
+
+    def write_pair(self, left, right):
+        """Queue a byte pair from the ZX8302 transmit buffer [C: MAME
+        microdrv.cpp bit_timer: every 8 bits the drive takes a pair]."""
+        if len(self.tx_pairs) < 8:        # two-byte hardware buffer [C]
+            self.tx_pairs.append((left & 0xFF, right & 0xFF))
+            return True
+        return False
 
     def _step_pair(self):
         i = self.pair_pos
-        erased = self.tape_erased[i]
-        # Gap level: erased pairs present a gap; changes propagate to
-        # the ZX8302 (status b3 + interrupt on the rising edge) [C MAME]
-        if bool(erased) != bool(self.gap_level):
-            self.gap_level = erased
-            if erased and self.on_gap is not None:
-                self.on_gap()
-        if not erased:
-            l = self.tape_left[i]
-            r = self.tape_right[i]
-            if self._armed:
-                # Sync hunt: preamble consumed, delivery starts after
-                # an FF/FF pair [C: MAME MDV_SYNC_SEARCH on FF FF]
-                if l == 0xFF and r == 0xFF:
-                    self._armed = False
-                    self._synced = True
-            elif self._synced:
-                self._latch[0] = l
-                self._latch[1] = r
-                self.rxrd = True
+        if self.write:
+            # Write head: erase head is physically ahead of it, so a
+            # written pair is always on erased media [C: MAME bit_timer
+            # "technically erase + write"]. The CPU's two-byte TX buffer
+            # feeds one pair per 80us.
+            left, right = self.tx_pairs.pop(0) if self.tx_pairs else (0, 0)
+            self.tape_left[i] = left
+            self.tape_right[i] = right
+            self.tape_erased[i] = 0
+            off = self._image_offset(i)
+            if off is not None:
+                self.cart.data[off] = left
+                self.cart.data[off + 1] = right
+            self.dirty = True
+            if self.on_write is not None:
+                self.on_write()           # TX buffer drained -> TX IRQ [C]
+        elif self.erase:
+            # Erase-only pulse: gap line high, track bytes zero [C MAME]
+            self.tape_left[i] = 0
+            self.tape_right[i] = 0
+            self.tape_erased[i] = 1
+            off = self._image_offset(i)
+            if off is not None:
+                self.cart.data[off] = 0
+                self.cart.data[off + 1] = 0
+            self.dirty = True
+        else:
+            erased = self.tape_erased[i]
+            # Gap level: erased pairs present a gap; changes propagate to
+            # the ZX8302 (status b3 + interrupt on the rising edge) [C MAME]
+            if bool(erased) != bool(self.gap_level):
+                self.gap_level = erased
+                if erased and self.on_gap is not None:
+                    self.on_gap()
+            if not erased:
+                l = self.tape_left[i]
+                r = self.tape_right[i]
+                if self._armed:
+                    # Sync hunt: preamble consumed, delivery starts after
+                    # an FF/FF pair [C: MAME MDV_SYNC_SEARCH on FF FF]
+                    if l == 0xFF and r == 0xFF:
+                        self._armed = False
+                        self._synced = True
+                elif self._synced:
+                    self._latch[0] = l
+                    self._latch[1] = r
+                    self.rxrd = True
         self.pair_pos = (self.pair_pos + 1) % len(self.tape_erased)
 
     # ------------------------------------------------------------- regs
@@ -517,8 +644,14 @@ class Microdrive:
             self._armed = True
             self._synced = False
             self.rxrd = False
+            self._bit_index = 0              # restart on the next byte [C]
+        was_write = self.write
         self.erase = 1 if (val & 0x08) else 0
         self.write = 1 if (val & 0x04) else 0
+        if was_write and not self.write:
+            # MDRDW dropped: discard an unfinished byte pair [C MAME
+            # zx8302.cpp mdv_control_w].
+            self.tx_pairs = []
         self.motor = self.chain & 1     # drive 1 selected -> running
 
     def read_track(self, track):

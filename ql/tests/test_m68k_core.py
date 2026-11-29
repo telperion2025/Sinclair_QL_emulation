@@ -365,17 +365,22 @@ class TestException(unittest.TestCase):
         self.assertEqual(cpu.a[7], 0x80002)
 
     def test_address_error(self):
-        from ql.m68k.core import AddressError
         cpu, _ = make_cpu([0x1010])           # move.b (a0),d0 is byte ok
         cpu.a[0] = 0x2000
         cpu.step()                            # fine
         cpu2, _ = make_cpu([0x3010])          # move.w (a0),d0 with odd a0
         cpu2.a[0] = 0x2001
-        pc0 = cpu2.pc
+        pc0, sr0 = cpu2.pc, cpu2.sr
         cpu2.step()
         self.assertEqual(cpu2.pc, cpu2.rd32(0x0C))  # vector 3 handler
-        # frame layout: [a7]=SR, [a7+2..5]=faulting PC
-        self.assertEqual(cpu2.rd32((cpu2.a[7] + 2) & 0xFFFFFFFF), pc0)
+        # [C: PRM] 68000 bus/address errors stack 14 bytes, not the
+        # usual 6: status, fault address, instruction word, old SR, PC.
+        sp = cpu2.a[7]
+        self.assertEqual(cpu2.rd16(sp) & 0x10, 0x10)  # status: read
+        self.assertEqual(cpu2.rd32((sp + 2) & 0xFFFFFFFF), 0x2001)
+        self.assertEqual(cpu2.rd16((sp + 6) & 0xFFFFFFFF), 0x3010)
+        self.assertEqual(cpu2.rd16((sp + 8) & 0xFFFFFFFF), sr0 & 0xFFFF)
+        self.assertEqual(cpu2.rd32((sp + 10) & 0xFFFFFFFF), pc0)
 
 
 class TestMisc(unittest.TestCase):
@@ -477,25 +482,25 @@ class TestMisc(unittest.TestCase):
         self.assertEqual(cpu.a[6], 0x0002846E)
         self.assertEqual(cpu.a[7], sp0)
 
-    def test_movem_predecrement_load_reversed(self):
-        # -(An) LOAD also uses the reversed mask: 4CE0 0106 with A0
-        # pointing past the block restores A6/A5/D7 from high to low.
-        cpu, bus = make_cpu([0x4CE0, 0x0106])   # movem.l -(a0),d7/a5/a6
-        base = 0x20000
-        def wr32(a, v):
-            bus.mem[a] = (v >> 24) & 0xFF
-            bus.mem[a + 1] = (v >> 16) & 0xFF
-            bus.mem[a + 2] = (v >> 8) & 0xFF
-            bus.mem[a + 3] = v & 0xFF
-        wr32(base, 0x11111111)                # D7, lowest
-        wr32(base + 4, 0x00040000)            # A5
-        wr32(base + 8, 0x0002846E)            # A6, highest
-        cpu.a[0] = base + 12                   # one past the block
+    def test_movem_predecrement_load_is_illegal(self):
+        # [C: PRM] Predecrement is register-to-memory only. The old core
+        # accepted MOVEM.L -(A0),... and a test pinned that wrong behaviour.
+        cpu, bus = make_cpu([0x4CE0, 0x0106], vectors={4: 0x2010})
+        cpu.a[0] = 0x20000
+        cpu.d[7] = 0x11111111
         cpu.step()
+        self.assertEqual(cpu.pc, 0x2010)
+        self.assertEqual(cpu.a[0], 0x20000)    # no side effects
         self.assertEqual(cpu.d[7], 0x11111111)
-        self.assertEqual(cpu.a[5], 0x00040000)
-        self.assertEqual(cpu.a[6], 0x0002846E)
-        self.assertEqual(cpu.a[0], base)
+
+    def test_movem_store_postincrement_and_pc_rel_are_illegal(self):
+        for op, ext, an in ((0x48D8, 0x0001, 0x20000),   # movem.l d0,(a0)+
+                            (0x48BA, 0x0001, 0)):       # movem.l d0,(d16,pc)
+            with self.subTest(op=hex(op)):
+                cpu, _ = make_cpu([op, ext], vectors={4: 0x2010})
+                cpu.a[0] = an
+                cpu.step()
+                self.assertEqual(cpu.pc, 0x2010)
 
     def test_move_to_absolute_long(self):
         # [C] ROM evidence: Minerva ss_int2 interrupt exit, 13C7 0001 8021
@@ -737,10 +742,6 @@ class TestMisc(unittest.TestCase):
         self.assertEqual(cpu.cycles - c0, 2)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class TestShiftCarry(unittest.TestCase):
     """Core bug 14: LSL/ASL carry is the last bit shifted OUT, not a
     result bit. ROM evidence: Minerva ss_int2 LSL.B #4,D7 (E90F) on the
@@ -893,3 +894,100 @@ class TestASLOverflowFlag(unittest.TestCase):
         cpu = self._run_op(0xE18F, 0x00800000)
         self.assertEqual(cpu.d[7], 0x80000000)
         self.assertEqual(cpu.v, 0)
+
+
+class TestCPUCorrectness(unittest.TestCase):
+    """Regressions for 68000 semantics fixed in the review pass."""
+
+    def test_chk_compares_dn_to_upper_bound(self):
+        # [C: PRM] CHK <ea>,Dn traps when Dn < 0 or Dn > <ea>; the old
+        # core compared the other way round (EA value against Dn).
+        cpu, _ = make_cpu([0x4181], vectors={6: 0x3000})  # chk d1,d0
+        cpu.d[0], cpu.d[1] = 2, 3
+        cpu.step()
+        self.assertNotEqual(cpu.pc, 0x3000)     # in range: no trap
+        cpu, _ = make_cpu([0x4181], vectors={6: 0x3000})
+        cpu.d[0], cpu.d[1] = 5, 3
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)        # above upper bound: trap
+
+    def test_chk_n_flag_from_tested_register(self):
+        cpu, _ = make_cpu([0x4181, 0x4E71], vectors={6: 0x3000})
+        cpu.d[0], cpu.d[1] = 0xFFFF, 3          # D0 = -1
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+        self.assertEqual(cpu.n, 1)              # N reflects Dn, not EA
+
+    def test_trap_stacks_instruction_end_pc(self):
+        for op, vec in ((0x4181, 6), (0x4E76, 7), (0x80C1, 5)):
+            with self.subTest(op=hex(op)):
+                cpu, _ = make_cpu([op, 0x4E71], vectors={vec: 0x3000})
+                if vec == 6:
+                    cpu.d[0], cpu.d[1] = 5, 3
+                elif vec == 7:
+                    cpu.v = 1
+                else:
+                    cpu.d[1] = 0
+                cpu.step()
+                self.assertEqual(cpu.pc, 0x3000)
+                sp = cpu.a[7]
+                self.assertEqual(cpu.rd32((sp + 2) & 0xFFFFFFFF), 0x1002)
+
+    def test_ipl7_is_never_masked(self):
+        # [C: PRM] level 7 is non-maskable; the old `pending_ipl > mask`
+        # test could never accept it with a 3-bit SR mask.
+        cpu, _ = make_cpu([0x4E71], vectors={31: 0x3000})
+        cpu.pending_ipl = 7
+        cpu.ipl_mask = 7
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+        self.assertEqual((cpu.sr >> 8) & 7, 7)
+
+    def test_trace_stacks_next_instruction_pc(self):
+        cpu, _ = make_cpu([0x4E71, 0x4E71], vectors={9: 0x3000})
+        cpu.t = 1
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+        sp = cpu.a[7]
+        self.assertEqual(cpu.rd32((sp + 2) & 0xFFFFFFFF), 0x1002)
+
+    def test_illegal_group4_ss3(self):
+        # 0x42C0 used to be decoded as CLR on the 68000; ss=3 is illegal.
+        cpu, _ = make_cpu([0x42C0, 0x4E71], vectors={4: 0x3000})
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+        sp = cpu.a[7]
+        self.assertEqual(cpu.rd32((sp + 2) & 0xFFFFFFFF), 0x1000)
+
+    def test_unwritable_ea_is_illegal(self):
+        # CLR.L A0 (address-register DIRECT, mode 1) has no writable EA;
+        # it must vector 4, not corrupt A0 or raise a Python error.
+        cpu, _ = make_cpu([0x4288, 0x4E71], vectors={4: 0x3000})
+        cpu.a[0] = 0x2000
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x3000)
+        self.assertEqual(cpu.a[0], 0x2000)
+
+    def test_movep_w_preserves_upper_word(self):
+        cpu, bus = make_cpu([0x0108, 0x0000])  # movep.w (0,a0),d0
+        cpu.a[0] = 0x2000
+        cpu.d[0] = 0x12345678
+        bus.mem[0x2000], bus.mem[0x2002] = 0xAA, 0xBB
+        cpu.step()
+        self.assertEqual(cpu.d[0], 0x1234AABB)
+
+    def test_div_overflow_clears_carry(self):
+        # [C: PRM] DIV overflow sets V and clears C (undefined on 68000
+        # only for the Z/N flags; C must be clear for RTR/CHK sequences).
+        for op, dst in ((0x80C1, 0x00010000), (0x81C1, 0x00010000)):
+            with self.subTest(op=hex(op)):
+                cpu, _ = make_cpu([op])
+                cpu.d[0], cpu.d[1] = dst, 1
+                cpu.c = 1
+                cpu.step()
+                self.assertEqual(cpu.v, 1)
+                self.assertEqual(cpu.c, 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

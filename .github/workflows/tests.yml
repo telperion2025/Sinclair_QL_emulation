@@ -14,4 +14,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Fast test suite (no ROM needed)
-        run: python3 -m unittest discover -s ql/tests -t .
+        run: python3 -B -m unittest discover -s ql/tests -t .
+      - name: Headless boot smoke test (pinned Minerva ROM)
+        run: >-
+          python3 -B -m ql.frontends.headless
+          --rom roms/Minerva_1.98a1.bin --frames 40
+          --ppm /tmp/opencode-ql-boot.ppm

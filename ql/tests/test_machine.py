@@ -7,7 +7,7 @@ import unittest
 from ql.sys.memorymap import MemoryMap, ROM_SIZE, RAM_BASE, IO_BASE
 from ql.sys.rom import KNOWN_ROMS
 from ql.chips.zx8302 import (ZX8302, INT_FRAME, INT_TRANSMIT, INT_GAP,
-                             MASK_TRANSMIT, MASK_GAP)
+                             MASK_TRANSMIT, MASK_GAP, MODE_MDV)
 from ql.chips.zx8301 import ZX8301, ROW_BYTES, MODE4_W, MODE4_H
 from ql.ipc.ipc8049 import IPC8049, KEYPOS
 from ql.sys.keyboard import Keyboard
@@ -161,38 +161,138 @@ class TestZX8302(unittest.TestCase):
         zx.advance(7_500_000, 7_500_000)
         self.assertEqual(zx.rtc, 1)
 
-    def test_tx_raises_transmit_irq(self):
+    def test_tx_raises_transmit_irq_after_frame(self):
         zx = ZX8302()
         seen = []
         zx.tx_sink = seen.append
         zx.tx_byte(0x41)
+        self.assertEqual(seen, [])            # still shifting
+        self.assertTrue(zx.status & 0x02)     # TX buffer full
+        zx.advance(5000, 7_500_000)           # 11 bits at 19200 baud
         self.assertEqual(seen, [0x41])
+        self.assertEqual(zx.status & 0x02, 0)
         self.assertEqual(zx.irq_pending & INT_TRANSMIT, INT_TRANSMIT)
+
+    def test_tx_routes_to_serial_endpoint(self):
+        from ql.sys.serial import LoopbackEndpoint
+        ep = LoopbackEndpoint()
+        ipc = IPC8049(serial1=ep)
+        zx = ZX8302()
+        zx.ipc = ipc
+        zx.write_reg(0x02, 0x00)              # SER1, 19200 baud
+        zx.write_reg(0x22, 0x55)
+        zx.advance(5000, 7_500_000)
+        self.assertEqual(ep.tx_log, [0x55])
+        self.assertTrue(ep.rx_pending)        # loopback staged for IPCOM 6
 
 
 class TestZX8301(unittest.TestCase):
+    # Imports here keep the ZX8301 tests self-contained.
+    from ql.chips.zx8301 import MODE8_W, MODE8_H, PALETTE
+
     def make(self):
         ram = bytearray(0x20000)
         return ZX8301(ram), ram
 
-    def test_mode4_render(self):
+    def _rgb(self, *indices):
+        """Palette indices -> exact framebuffer RGB bytes."""
+        return b''.join(bytes(self.PALETTE[i]) for i in indices)
+
+    @staticmethod
+    def _mode8_word(colours, flash=(0, 0, 0, 0)):
+        """Encode 4 MODE 8 pixels as (t1 red+flash, t2 green+blue)."""
+        t1 = t2 = 0
+        for k, (colour, f) in enumerate(zip(colours, flash)):
+            shift = 7 - 2 * k
+            t1 |= ((colour >> 2) & 1) << shift | f << (shift - 1)
+            t2 |= ((colour >> 1) & 1) << shift | (colour & 1) << (shift - 1)
+        return t1, t2
+
+    def test_mode4_render_planar(self):
         zx, ram = self.make()
         zx.write_ctrl(0x00)               # mode 4, on, base 0x20000
-        ram[0] = 0b00011011               # pixels 0,1,2,3
+        # One word: byte 0 is the green plane, byte 1 the red plane;
+        # plane bit 7 is pixel 0. Result: red green white black green
+        # red white black (MODE 4 only ever uses palette 0, 2, 4, 7).
+        ram[0], ram[1] = 0b01101010, 0b10100110
         w, h, fb = zx.render()
         self.assertEqual((w, h), (MODE4_W, MODE4_H))
-        # pixel 0 = colour 0 (black), pixel 3 = colour 3 (blue)
-        p0 = fb[0:3]
-        p3 = fb[9:12]
-        self.assertEqual(p0, b'\x00\x00\x00')
-        self.assertEqual(p3, b'\x00\x00\xff')
+        self.assertEqual(len(fb), MODE4_W * MODE4_H * 3)
+        self.assertEqual(fb[0:24], self._rgb(2, 4, 7, 0, 4, 2, 7, 0))
+        self.assertEqual(fb[24:27], b'\x00\x00\x00')  # pixel 8 untouched
+
+    def test_mode8_render_colours(self):
+        zx, ram = self.make()
+        zx.write_ctrl(0x08)               # mode 8, on, base 0x20000
+        for k, colours in enumerate(((0, 1, 2, 3), (4, 5, 6, 7))):
+            ram[2 * k], ram[2 * k + 1] = self._mode8_word(colours)
+        w, h, fb = zx.render()
+        self.assertEqual((w, h), (self.MODE8_W, self.MODE8_H))
+        self.assertEqual(len(fb), self.MODE8_W * self.MODE8_H * 3)
+        self.assertEqual(fb[0:24], self._rgb(0, 1, 2, 3, 4, 5, 6, 7))
+        self.assertEqual(fb[24:27], b'\x00\x00\x00')  # pixel 8 untouched
+
+    def test_mode8_flash_phases(self):
+        zx, ram = self.make()
+        zx.write_ctrl(0x08)               # mode 8
+        # Flash bits bracket pixels 1-2. The opening bit's own colour
+        # (blue, index 1) is the alternate colour shown in the active
+        # phase; the closing bit restores each pixel's own colour.
+        ram[0], ram[1] = self._mode8_word((1, 2, 4, 7), (1, 0, 0, 1))
+        zx.frame_count = 0
+        self.assertFalse(zx.flash_active)
+        self.assertEqual(zx.render()[2][0:12], self._rgb(1, 2, 4, 7))
+
+        zx.frame_count = 0x20             # sQLux (curframe & 0x20)
+        self.assertTrue(zx.flash_active)
+        self.assertEqual(zx.render()[2][0:12], self._rgb(1, 1, 1, 7))
+
+        # next_frame() wraps after 64 frames and toggles the phase every 32.
+        zx.frame_count = 0x3F
+        zx.next_frame()
+        self.assertEqual(zx.frame_count, 0)
+        self.assertFalse(zx.flash_active)
+        for _ in range(32):
+            zx.next_frame()
+        self.assertTrue(zx.flash_active)
+        self.assertEqual(zx.render()[2][0:12], self._rgb(1, 1, 1, 7))
+
+    def test_mode8_flash_spans_words_and_resets_per_line(self):
+        zx, ram = self.make()
+        zx.write_ctrl(0x08)
+        # Opening flash bit at pixel 3 (end of word 0), closing bit at
+        # pixel 5 (word 1). Pixel 4 is the bracketed alternate colour.
+        a = self._mode8_word((0, 0, 0, 4), (0, 0, 0, 1))
+        b = self._mode8_word((3, 6, 0, 0), (0, 1, 0, 0))
+        row = bytes((a[0], a[1], b[0], b[1])) + bytes(ROW_BYTES - 4)
+        for y in range(2):
+            ram[y * ROW_BYTES:(y + 1) * ROW_BYTES] = row
+        row_rgb = self.MODE8_W * 3
+        zx.frame_count = 0
+        fb = zx.render()[2]
+        self.assertEqual(fb[0:24], self._rgb(0, 0, 0, 4, 3, 6, 0, 0))
+        self.assertEqual(fb[row_rgb:row_rgb + 24],
+                         self._rgb(0, 0, 0, 4, 3, 6, 0, 0))
+        zx.frame_count = 0x20
+        fb = zx.render()[2]
+        self.assertEqual(fb[0:24], self._rgb(0, 0, 0, 4, 4, 6, 0, 0))
+        self.assertEqual(fb[row_rgb:row_rgb + 24],
+                         self._rgb(0, 0, 0, 4, 4, 6, 0, 0))
 
     def test_display_off_blank(self):
         zx, _ = self.make()
         zx.write_ctrl(0x02)               # bit1 = off
         w, h, fb = zx.render()
-        self.assertEqual(len(fb), MODE4_W * MODE4_H * 3)
-        self.assertEqual(fb, b'\x00' * len(fb))
+        self.assertEqual((w, h), (MODE4_W, MODE4_H))
+        self.assertEqual(fb, b'\x00' * (w * h * 3))
+
+    def test_display_off_mode8_blank(self):
+        zx, ram = self.make()
+        zx.write_ctrl(0x0A)               # mode 8 + off
+        ram[0:4] = b'\xff\xff\xff\xff'   # screen RAM must be ignored
+        w, h, fb = zx.render()
+        self.assertEqual((w, h), (self.MODE8_W, self.MODE8_H))
+        self.assertEqual(fb, b'\x00' * (w * h * 3))
 
     def test_mode8_base(self):
         zx, _ = self.make()
@@ -246,6 +346,31 @@ class TestIPC(unittest.TestCase):
         bits = self._read_bits(8)
         self.assertEqual(bits, [0] * 8)          # no data queued
 
+    def test_serial_open_recv_and_status(self):
+        from ql.sys.serial import SerialEndpoint
+        ep = SerialEndpoint()
+        self.ipc.serial1 = ep
+        self._send_nibble(2)                     # SER1 open
+        ep.feed(b'AB')
+        self._send_nibble(1)                     # status
+        status = 0
+        for bit in self._read_bits(8):
+            status = (status << 1) | bit
+        self.assertEqual(status & 0x10, 0x10)    # SER1 data available
+
+        self._send_nibble(6)                     # SER1 receive
+
+        def byte():
+            value = 0
+            for bit in self._read_bits(8):
+                value = (value << 1) | bit
+            return value
+
+        self.assertEqual(byte(), 0x3E)          # -2 count [C: $289]
+        self.assertEqual(byte(), ord('A'))
+        self.assertEqual(byte(), ord('B'))
+        self.assertFalse(ep.rx_pending)
+
     def test_random_answers_two_bytes(self):
         self._send_nibble(14)                    # random command
         first = self._read_bits(16)
@@ -286,19 +411,27 @@ class TestIPC(unittest.TestCase):
         bits = self._read_bits(8)
         self.assertEqual(bits[6], 0, 'ipc..so still set after kiso_cmd')
 
-    def test_status_key_held(self):
+    def test_status_bits(self):
+        # [C: firmware $228-$249, Minerva ipcmd] b0 = keyboard interrupt
+        # (buffer has data), b2 = modifier state changed with key held,
+        # b3 = debounced repeat/held flag (not set on the first press).
         self.ipc.press('A')
         self._send_nibble(1)
         bits = self._read_bits(8)
-        # bit0 (ipc..kb, last bit on the wire) set; bit3 (key held) set
-        self.assertEqual(bits[-1], 1)
-        self.assertEqual(bits[-4], 1)
+        self.assertEqual(bits[-1], 1)    # b0: keydef queued
+        self.assertEqual(bits[-3], 0)    # b2: no modifier change
+        self.assertEqual(bits[-4], 0)    # b3: not debounced yet
+
+        self.ipc.press('SHIFT')
+        self._send_nibble(1)
+        bits = self._read_bits(8)
+        self.assertEqual(bits[-3], 1)    # b2: SHIFT held with key
 
     def test_keyboard_read_delivers_keydef(self):
         self.ipc.press('A')
         self._send_nibble(8)                     # read keyboard
-        count = self._read_bits(4)               # nibble: held + count
-        self.assertEqual(count, [1, 0, 0, 1])     # held, count = 1
+        count = self._read_bits(4)               # nibble: repeat + count
+        self.assertEqual(count, [0, 0, 0, 1])     # no repeat, count = 1
         sca = self._read_bits(4)
         self.assertEqual(sca, [0, 0, 0, 0])       # no modifiers, not lost
         code = self._read_bits(8)
@@ -306,10 +439,10 @@ class TestIPC(unittest.TestCase):
         for b in code:
             val = (val << 1) | b
         self.assertEqual(val, 3 * 8 + 4)         # 'A' = keytab row 3 bit 4
-        # queue now empty: next read reports count 0
+        # queue now empty: next read reports count 0 with no repeat flag
         self._send_nibble(8)
         count = self._read_bits(4)
-        self.assertEqual(count, [1, 0, 0, 0])     # still held, count 0
+        self.assertEqual(count, [0, 0, 0, 0])
 
     def test_keyboard_shift_in_sca(self):
         self.ipc.press('SHIFT')
@@ -321,14 +454,70 @@ class TestIPC(unittest.TestCase):
         self.assertEqual(sca, [0, 1, 0, 0])
 
     def test_keyrow_read(self):
+        # [C: firmware $276-$285] param n drives P1 bit n; the modifier
+        # row is P1 bit 7, i.e. param 7. The old test used param 0 and
+        # pinned the wrong physical row.
         self.ipc.press('SHIFT')
         self._send_nibble(9)                     # keyrow command
-        self._send_nibble(0)                     # row 0 (modifier row)
+        self._send_nibble(7)                     # P1 bit 7 = modifier row
         bits = self._read_bits(8)
         val = 0
         for b in bits:
             val = (val << 1) | b
-        self.assertEqual(val, 0x01)              # SHIFT at bit 0
+        self.assertEqual(val, 0x01)              # SHIFT at P0 bit 0
+
+    def test_keyrow_other_row(self):
+        # 'A' is key code 3*8+4 (KEYROW row 3); param 4 drives P1 bit 4.
+        self.ipc.press('A')
+        self._send_nibble(9)
+        self._send_nibble(4)
+        bits = self._read_bits(8)
+        val = 0
+        for b in bits:
+            val = (val << 1) | b
+        self.assertEqual(val, 0x10)
+
+    def test_repeat_flag_in_status_and_keynibble(self):
+        self.ipc.press('A')
+        self.ipc.advance(25)                     # default 0.5 s delay
+        self.assertTrue(self.ipc._repeat_pending)
+        self._send_nibble(1)
+        bits = self._read_bits(8)
+        self.assertEqual(bits[-4], 1)            # status b3
+        self.assertEqual(bits[-1], 1)            # status b0 forced high
+        self._send_nibble(8)
+        self.assertEqual(self._read_bits(4), [1, 0, 1, 0])  # repeat + 2 keys
+        self.ipc.advance()                       # held flag stays latched
+        self.assertTrue(self.ipc._repeat_pending)
+        self.ipc.release('A')
+        self.assertFalse(self.ipc._repeat_pending)
+
+    def test_reset_clears_full_ipc_state(self):
+        self.ipc.press('A')
+        self.ipc.press('SHIFT')
+        self.ipc.sound_on = True
+        self._send_nibble(0)                     # reset command
+        self.assertEqual(self.ipc.keydefs, [])
+        self.assertEqual(self.ipc._mods, 0x04)   # physical SHIFT stays down
+        self.assertTrue(self.ipc.is_down('SHIFT'))
+        self.assertFalse(self.ipc.sound_on)
+        self.assertEqual(self.ipc.baud_code, 3)  # 9600 baud [C]
+
+    def test_overflow_keeps_first_seven(self):
+        for name in ('X', 'V', 'N', 'COMMA', '8', '2', '6', 'Q'):
+            self.ipc.press(name)
+        self.assertEqual(len(self.ipc.keydefs), 7)
+        self._send_nibble(8)
+        self.assertEqual(self._read_bits(4), [0, 1, 1, 1])  # 7 keydefs
+        scas = []
+        for _ in range(7):
+            n = 0
+            for bit in self._read_bits(4):
+                n = (n << 1) | bit
+            scas.append(n)
+            self._read_bits(8)
+        self.assertEqual(scas[-1] & 0x08, 8)     # OVF on last SCA [C]
+        self.assertEqual(scas[0] & 0x08, 0)
 
     def test_test_command_echoes(self):
         self._send_nibble(15)
@@ -747,6 +936,8 @@ class TestMDVLoad(unittest.TestCase):
         raw = MicrodriveCartridge(data)
         raw_ok = sum(1 for n in range(SECTORS) if raw.data_ck_ok(n))
         self.assertEqual(raw_ok, 215)          # [S: docs/ql/mdv-format.md]
+        self.assertEqual(sum(1 for n in range(SECTORS)
+                             if raw.hdr_ck_ok(n)), 0)  # 0x0FFA seed
         # attach repairs to the ROM law by default
         m = QLMachine()
         m.attach_mdv(data)
@@ -756,7 +947,8 @@ class TestMDVLoad(unittest.TestCase):
         # repair also formats the blank tail (40 unformatted sectors)
         # as free sectors, so after attach every sector is ROM-valid
         ok = sum(1 for n in range(SECTORS)
-                 if cart.data_ck_ok(n) and cart.blk_ck_ok(n))
+                 if cart.hdr_ck_ok(n) and cart.data_ck_ok(n)
+                 and cart.blk_ck_ok(n))
         self.assertEqual(ok, SECTORS)
         # Sector numbers are scattered: many distinct values in tape order
         nums = {cart.sector_number(n) for n in range(SECTORS)}
@@ -771,19 +963,23 @@ class TestMDVLoad(unittest.TestCase):
                 if m2.zx8302.mdv.cart.data_ck_ok(n)), 215)
 
     def test_repair_image(self):
-        from ql.sys.mdv import repair_image, build_sector, BLK_CK, DAT_CK
+        from ql.sys.mdv import (repair_image, build_sector, HDR_CK,
+                                BLK_CK, DAT_CK)
         img = bytearray(build_sector(number=7, name='t', file_no=2,
                                      block=1, data=b'hello'))
         img += bytearray(build_sector(number=8, name='t'))
-        # corrupt both checksums of sector 0
+        # corrupt all three checksums of sector 0
+        img[HDR_CK] ^= 0xFF
         img[BLK_CK] ^= 0xFF
         img[DAT_CK] ^= 0xFF
         cart = MicrodriveCartridge(bytes(img))
+        self.assertFalse(cart.hdr_ck_ok(0))
         self.assertFalse(cart.blk_ck_ok(0))
         self.assertFalse(cart.data_ck_ok(0))
         fixed, n = repair_image(bytes(img))
         self.assertEqual(n, 2)
         cart2 = MicrodriveCartridge(fixed)
+        self.assertTrue(cart2.hdr_ck_ok(0))
         self.assertTrue(cart2.blk_ck_ok(0))
         self.assertTrue(cart2.data_ck_ok(0))
         self.assertTrue(cart2.blk_ck_ok(1))
@@ -791,6 +987,50 @@ class TestMDVLoad(unittest.TestCase):
         again, n2 = repair_image(fixed)
         self.assertEqual(again, fixed)
         self.assertEqual(n2, 2)
+
+    def test_write_pair_updates_tape_and_image(self):
+        cart = MicrodriveCartridge(build_sector(number=4, name='w'))
+        mdv = Microdrive(cart)
+        mdv.control(0x03)                   # select clock high
+        mdv.control(0x01)                   # select drive (motor on)
+        mdv.control(0x05)                   # write line asserted
+        self.assertTrue(mdv.write_pair(0xAA, 0x55))
+        mdv.advance(PAIR_CYCLES)
+        self.assertEqual(mdv.tape_left[0], 0xAA)
+        self.assertEqual(mdv.tape_right[0], 0x55)
+        self.assertEqual(mdv.tape_erased[0], 0)
+        self.assertEqual(cart.data[0:2], b'\xAA\x55')
+        self.assertTrue(mdv.dirty)
+        self.assertEqual(mdv.tx_pairs, [])
+
+    def test_erase_only_pulse_marks_gap(self):
+        cart = MicrodriveCartridge(build_sector(number=4, name='w'))
+        mdv = Microdrive(cart)
+        mdv.control(0x03)
+        mdv.control(0x01)
+        mdv.control(0x09)                   # erase, no write
+        mdv.advance(PAIR_CYCLES)
+        self.assertEqual(mdv.tape_erased[0], 1)
+        self.assertEqual(mdv.gap_level, 1)
+        self.assertEqual(cart.data[0:2], b'\x00\x00')
+
+    def test_zx8302_mdv_write_drains_to_tape(self):
+        zx = ZX8302()
+        cart = MicrodriveCartridge(build_sector(number=4, name='w'))
+        mdv = Microdrive(cart)
+        zx.mdv = mdv
+        zx.write_reg(0x02, MODE_MDV << 3)   # transmit control: MDV
+        zx.write_reg(0x20, 0x03)            # select clock high
+        zx.write_reg(0x20, 0x01)            # motor on
+        zx.write_reg(0x20, 0x05)            # write on
+        zx.write_reg(0x22, 0x11)
+        zx.write_reg(0x22, 0x22)
+        self.assertTrue(zx.status & 0x02)   # two-byte buffer full
+        self.assertEqual(zx.mdv_tx_pair, (0x11, 0x22))
+        mdv.advance(PAIR_CYCLES)
+        self.assertEqual(cart.data[0:2], b'\x11\x22')
+        self.assertEqual(zx.status & 0x02, 0)
+        self.assertTrue(zx.irq_pending & INT_TRANSMIT)
 
     def test_no_motor_idle(self):
         cart = MicrodriveCartridge()
@@ -1208,6 +1448,57 @@ class TestMinervaMDVRead(unittest.TestCase):
         self.assertIn('testmdv', text,
                       'DIR did not print the medium name (console '
                       'capture was %r)' % text)
+
+    def test_dir_real_dump_lists_files(self):
+        """Milestone 39: ROM-level DIR of the bundled 255-sector real
+        cartridge. `repair_image()` must normalise the 0x0FFA sector-header
+        seed as well as the block/data checksums, or md_serve never sets
+        md_estat and dd_mdvop waits forever [S: docs/ql/mdv-format.md]."""
+        path = os.environ.get('QL_MDV_DUMP') or os.path.join(
+            os.path.dirname(__file__), '..', '..', 'resources', 'mdv',
+            'ABA245.mdv')
+        with open(path, 'rb') as f:
+            data = f.read()
+        m = QLMachine()
+        m.zx8302.set_rtc_from_host = lambda: None
+        m.load_rom(load_minerva_rom())
+        m.attach_mdv(data)                  # repair=True (default)
+        m.boot()
+        for _ in range(800):                # reach the SuperBASIC prompt
+            m.run_frame()
+        sx_base = self._r32(m, 0x2807C)     # sv_chtop [C: inc/sv]
+        font = self._r32(m, sx_base + 0x28)  # sx_f0 [C: inc/sx]
+        orig_read8 = m.bus.read8
+        chars = []
+
+        def spy(addr):
+            if font <= addr < font + 9 * 256:
+                d = addr - font - 2
+                if d >= 0 and d % 9 == 0:
+                    chars.append(chr(d // 9 + 31))
+            return orig_read8(addr)
+
+        m.bus.read8 = spy
+        try:
+            m.type_line('dir mdv1_')
+            m.run(500)          # real tape: map + directory read settling
+        finally:
+            m.bus.read8 = orig_read8
+
+        out = []
+        for c in chars:
+            if not out or out[-1] != c:
+                out.append(c)
+        text = ''.join(out)
+        self.assertIn('ABA_2.45', text,
+                      'DIR did not open the real medium (console '
+                      'capture was %r)' % text)
+        self.assertIn('clone', text,
+                      'DIR did not list the real cartridge files '
+                      '(console capture was %r)' % text)
+        self.assertIn('Abacus', text,
+                      'DIR did not list the real cartridge files '
+                      '(console capture was %r)' % text)
 
     def test_boot_file_executes(self):
         """Milestone 38: the ROM boots FROM MDV. sb_start tries to

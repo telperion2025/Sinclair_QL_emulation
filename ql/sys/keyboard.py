@@ -60,21 +60,30 @@ class Keyboard:
         return self.ipc.is_down(name)
 
     # ---------------------------------------------------- char typing
-    def type_char(self, ch, ctrl=False):
-        """Type one host character as the QL ROM would receive it:
-        resolve (base key, SHIFT needed), tap the key, and hold SHIFT
-        around it only if we pressed it ourselves (a physically held
-        SHIFT stays held). The ROM does the actual glyph from the
-        keydef sca nibble [C: Minerva tb_kbenc]."""
+    def char_chord(self, ch, ctrl=False):
+        """Resolve a host character to (QL base key, shift, ctrl) [S].
+
+        The ROM does the actual glyph from the keydef SCA nibble
+        [C: Minerva tb_kbenc]; this only picks the physical keys.
+        Returns None for characters with no QL key.
+        """
         if len(ch) != 1:
-            return
+            return None
         if ch in SHIFTED_HOST:
             base, shift = SHIFTED_HOST[ch], True
         else:
             base = HOST_KEYS.get(ch, ch.upper())
             if base not in KEYPOS:
-                return
+                return None
             shift = ch.isalpha() and ch.isupper()
+        return base, shift, ctrl
+
+    def press_chord(self, base, shift=False, ctrl=False):
+        """Press a resolved chord, returning a token for release_chord.
+
+        SHIFT/CTRL are only pressed when the host does not already hold
+        them, so a physical modifier stays down after the chord ends.
+        """
         own_shift = shift and not self.is_down('SHIFT')
         own_ctrl = ctrl and not self.is_down('CTRL')
         if own_shift:
@@ -82,8 +91,24 @@ class Keyboard:
         if own_ctrl:
             self.key_down('CTRL')
         self.key_down(base)
+        return base, own_shift, own_ctrl
+
+    def release_chord(self, chord):
+        base, own_shift, own_ctrl = chord
         self.key_up(base)
         if own_ctrl:
             self.key_up('CTRL')
         if own_shift:
             self.key_up('SHIFT')
+
+    def type_char(self, ch, ctrl=False):
+        """Tap one host character as the QL ROM would receive it.
+
+        Headless callers use this (press+release in one step). The pygame
+        front-end uses press_chord/release_chord instead so held keys
+        drive the IPC autorepeat and KEYUP events release them.
+        """
+        chord = self.char_chord(ch, ctrl)
+        if chord is None:
+            return
+        self.release_chord(self.press_chord(*chord))

@@ -46,7 +46,17 @@ AUTOVEC_BASE = 25   # autovector 24+level: level 1 -> 25
 
 
 class AddressError(Exception):
-    pass
+    """A word/longword access to an odd address.
+
+    Carries the fault address and access direction so the exception
+    handler can stack the full 68000 address-error frame [C: PRM].
+    """
+
+    def __init__(self, addr, read=True):
+        self.addr = addr & 0xFFFFFFFF
+        self.read = read
+        super().__init__('address error at 0x%06X (%s)'
+                         % (self.addr, 'read' if read else 'write'))
 
 
 class M68KError(Exception):
@@ -95,6 +105,9 @@ class CPU:
         self.stopped = False
         self.cycles = 0
         self._dispatch = {}
+        self.op_pc = 0              # address of the opcode being stepped
+        self._fetch_count = 0       # words fetched by the current step
+        self._vector_count = 0      # exception entries, for trace suppression
 
     # ---------------------------------------------------------------- SR
 
@@ -158,23 +171,23 @@ class CPU:
 
     def rd16(self, addr):
         if addr & 1:
-            raise AddressError('r%06x' % addr)
+            raise AddressError(addr, True)
         return (self.rd8(addr) << 8) | self.rd8(addr + 1)
 
     def wr16(self, addr, val):
         if addr & 1:
-            raise AddressError('w%06x' % addr)
+            raise AddressError(addr, False)
         self.wr8(addr, (val >> 8) & 0xFF)
         self.wr8(addr + 1, val & 0xFF)
 
     def rd32(self, addr):
         if addr & 1:
-            raise AddressError('r%06x' % addr)
+            raise AddressError(addr, True)
         return (self.rd16(addr) << 16) | self.rd16(addr + 2)
 
     def wr32(self, addr, val):
         if addr & 1:
-            raise AddressError('w%06x' % addr)
+            raise AddressError(addr, False)
         self.wr16(addr, (val >> 16) & 0xFFFF)
         self.wr16(addr + 2, val & 0xFFFF)
 
@@ -195,6 +208,7 @@ class CPU:
         """
         v = self.rd16(self.pc)
         self.pc = (self.pc + 2) & 0xFFFFFFFF
+        self._fetch_count += 1
         return v
 
     # --------------------------------------------------------------- stack
@@ -219,20 +233,24 @@ class CPU:
 
     # ---------------------------------------------------------- exceptions
 
-    def exception(self, vector, pushed_pc=None, level=None):
+    def exception(self, vector, pushed_pc=None, level=None, error_frame=None):
         """Enter an exception: push PC + old SR, switch to supervisor.
 
         `pushed_pc` is the program-counter value stacked as the return
-        address. For instruction-related traps that is the word boundary of
-        the offending opcode (pc - 2 after the fetch); for interrupts it is
-        the pc of the *next* unexecuted instruction (plain self.pc).
+        address. For traps that abort an instruction (illegal, privilege,
+        CHK, TRAPV, zero divide, line A/F) it is the address AFTER the
+        instruction, which is self.pc at handler time; for bus/address
+        errors it is the faulting instruction's PC, captured by step().
 
         `level`, when given (autovectored interrupts), is written into the
         SR interrupt mask on entry, as the real 68000 does during interrupt
         acknowledgement. This prevents the same interrupt from re-firing
-        while its handler runs (it would otherwise nest forever, since the
-        external pending flag is only cleared when the handler writes the
-        ZX8302 interrupt-acknowledge register).
+        while its handler runs.
+
+        `error_frame`, when given, is (status, fault_address, instruction_word)
+        for a 68000 bus/address error. Those exceptions stack 14 bytes, not
+        the usual 6 [C: PRM]. Status bit 4 marks a read; other function-code
+        bits are approximated [S].
         """
         old_sr = self.sr
         self._set_s(1)
@@ -241,9 +259,21 @@ class CPU:
             self.ipl_mask = level
         if pushed_pc is None:
             pushed_pc = self.pc
-        self.push32(pushed_pc)
-        self.push16(old_sr)
+        if error_frame is not None:
+            # 68000 bus/address-error frame [C: PRM], from low memory up:
+            # access status (2), fault address (4), instruction word (2),
+            # old SR (2), saved PC (4). Push it in reverse order.
+            status, fault_addr, instr_word = error_frame
+            self.push32(pushed_pc)
+            self.push16(old_sr)
+            self.push16(instr_word & 0xFFFF)
+            self.push32(fault_addr)
+            self.push16(status & 0xFFFF)
+        else:
+            self.push32(pushed_pc)
+            self.push16(old_sr)
         self.pc = self.rd32(vector * 4)
+        self._vector_count += 1
 
     def reset(self):
         """Hard reset: fetch SSP from vector 0 and PC from vector 4.
@@ -379,6 +409,17 @@ class CPU:
         else:
             raise M68KError('EA write')
 
+    def _wr_ea(self, size, ea, value):
+        """Destination-aware write: An and immediate are illegal for the
+        single-operand/bit/Scc/memory-shift groups [C: PRM]. Returns False
+        after entering vector 4 when the EA is not writable.
+        """
+        if ea[0] in ('a', 'i'):
+            self._op_illegal(0)
+            return False
+        self.write_ea(size, ea, value)
+        return True
+
     # ------------------------------------------------------------ condition
 
     def cond(self, cc):
@@ -428,7 +469,9 @@ class CPU:
         # higher than the SR mask is what wakes a stopped 68000. On entry,
         # the mask is raised to the interrupt's level (68000 semantics), so
         # the handler runs with equal-or-lower levels masked off.
-        if self.pending_ipl > self.ipl_mask:
+        # IPL7 is non-maskable on the 68000/68008 [C: PRM]; a 3-bit SR
+        # mask can never be smaller than 7, so it needs its own test.
+        if self.pending_ipl > self.ipl_mask or self.pending_ipl == 7:
             self.stopped = False       # interrupt acknowledgement ends STOP
             self.exception(24 + self.pending_ipl, level=self.pending_ipl)
             return
@@ -437,20 +480,37 @@ class CPU:
             return
         traced = self.t
         pc0 = self.pc
+        self.op_pc = pc0
+        self._fetch_count = 0
+        vectors_before = self._vector_count
         op = self.fetch16()
         fn = self._dispatch.get(op)
         if fn is None:
             fn = self._classify(op)
             self._dispatch[op] = fn
+        faulted = False
         try:
             fn()
-        except AddressError:
+        except AddressError as err:
             # A word/longword access to an odd address is a group-0
-            # address-error exception on the 68008, not a Python
-            # crash. The stacked PC is the faulting instruction.
-            self.exception(V_ADDRESS, pushed_pc=pc0)
-        if traced:
-            self.exception(V_TRACE, pushed_pc=pc0)
+            # address-error exception on the 68008, not a Python crash.
+            # The full 14-byte frame includes the fault address and the
+            # faulting instruction word [C].
+            faulted = True
+            self.exception(V_ADDRESS, pushed_pc=pc0,
+                           error_frame=(0x0010 if err.read else 0x0000,
+                                        err.addr, op))
+        except M68KError:
+            # Illegal effective-address encodings must vector to the
+            # illegal-instruction handler, never escape as Python errors.
+            faulted = True
+            self.exception(V_ILLEGAL, pushed_pc=pc0)
+        if traced and not faulted and self._vector_count == vectors_before:
+            # Trace stacks the address where execution would continue:
+            # the end of the instruction, or a taken branch destination.
+            pc_after = (pc0 + 2 * self._fetch_count) & 0xFFFFFFFF
+            self.exception(V_TRACE,
+                           pushed_pc=self.pc if self.pc != pc_after else pc_after)
 
     def run(self, slots):
         target = self.cycles + slots
@@ -494,7 +554,9 @@ class CPU:
         return functools.partial(self._op_lineF, op)
 
     def _op_illegal(self, op):
-        self.exception(V_ILLEGAL, pushed_pc=self.pc - 2)
+        # Handlers may have consumed extension words before discovering an
+        # illegal EA, so pc-2 is not necessarily the opcode address.
+        self.exception(V_ILLEGAL, pushed_pc=self.op_pc)
 
     # ------------------------------------------------------------- group 0
 
@@ -607,7 +669,7 @@ class CPU:
             val ^= bv
         else:
             val |= bv
-        self.write_ea(size, ea, val & MASK[size])
+        self._wr_ea(size, ea, val & MASK[size])
 
     def _op_movep(self, op):
         to_reg = not op & 0x0080
@@ -616,9 +678,10 @@ class CPU:
         dn = (op >> 9) & 7
         addr = (self.a[an] + s16(self.fetch16())) & 0xFFFFFFFF
         if to_reg:
-            v = 0
+            # MOVEP.W leaves the upper word of Dn unchanged [C: PRM].
+            v = (self.d[dn] & 0xFFFF0000) if size == WORD else 0
             for i in range(size):
-                v = (v << 8) | self.rd8(addr + 2 * i)
+                v |= self.rd8(addr + 2 * i) << (8 * (size - 1 - i))
             self.d[dn] = v & 0xFFFFFFFF
         else:
             v = self.d[dn]
@@ -679,7 +742,9 @@ class CPU:
             if ss == 3:
                 return functools.partial(self._op_lea, op)
             return functools.partial(self._op_illegal, op)
-        if nib == 0x2:                         # CLR (0x42C0 = MOVE CCR, 68010)
+        if nib == 0x2:                         # CLR; ss=3 is illegal on the 68000
+            if ss == 3:
+                return functools.partial(self._op_illegal, op)
             return functools.partial(self._op_clr, op)
         if nib == 0x4:                         # NEG / MOVE to CCR
             if ss == 3:
@@ -759,12 +824,12 @@ class CPU:
         self.v = 1 if (val & (mask >> 1) + 1) and (res & (mask >> 1) + 1) else 0
         self.n = 1 if res & ((mask >> 1) + 1) else 0
         self.z = 0 if res else self.z
-        self.write_ea(size, ea, res)
+        self._wr_ea(size, ea, res)
 
     def _op_clr(self, op):
         size = S_1OP[(op >> 6) & 3]
         ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
-        self.write_ea(size, ea, 0)
+        self._wr_ea(size, ea, 0)
         self._flags_logic(0, MASK[size])
 
     def _op_neg(self, op):
@@ -773,7 +838,7 @@ class CPU:
         val = self.read_ea(size, ea)
         self._flags_sub(val, 0, MASK[size])
         self.x = self.c
-        self.write_ea(size, ea, (-val) & MASK[size])
+        self._wr_ea(size, ea, (-val) & MASK[size])
 
     def _op_not(self, op):
         # NOT <ea>: logical complement. C and V are always cleared;
@@ -783,7 +848,7 @@ class CPU:
         val = self.read_ea(size, ea)
         res = (~val) & MASK[size]
         self._flags_logic(res, MASK[size])
-        self.write_ea(size, ea, res)
+        self._wr_ea(size, ea, res)
 
     def _op_swap(self, op):
         r = op & 7
@@ -791,7 +856,11 @@ class CPU:
         self._flags_logic(self.d[r], 0xFFFFFFFF)
 
     def _op_pea(self, op):
-        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        m, r = (op >> 3) & 7, op & 7
+        if m in (0, 1) or (m == 7 and r == 4):
+            self._op_illegal(op)
+            return
+        ea = self.ea_resolve(LONG, m, r)
         self.push32(ea[1] & 0xFFFFFFFF)
 
     def _op_nbcd(self, op):
@@ -803,7 +872,7 @@ class CPU:
         self.z = 0 if res else self.z
         self.c = 0 if (lo == 0 and self.x == 0) else 1
         self.x = self.c
-        self.write_ea(BYTE, ea, res)
+        self._wr_ea(BYTE, ea, res)
 
     def _op_ext(self, op, size):
         r = op & 7
@@ -826,15 +895,16 @@ class CPU:
           - control-mode predecrement -(An) STORE walks registers A6..D0
             (descending), decrementing An once per register, so the first
             register listed lands at the lowest address;
-          - -(An) LOAD walks D0..A6 (ascending), decrementing An before
-            each fetch;
+          - predecrement LOAD and postincrement STORE are illegal [C: PRM];
           - all other modes walk D0..A6 ascending from the base address.
         """
         size = LONG if op & 0x0040 else WORD
         mask = self.fetch16()
         m, reg = (op >> 3) & 7, op & 7
         if store:
-            if m == 3:
+            # Register-to-memory: control-alterable or predecrement only.
+            # Postincrement and PC-relative are illegal [C: PRM].
+            if m in (0, 1, 3) or (m == 7 and reg in (2, 3, 4)):
                 self._op_illegal(op)
                 return
             if m == 4:                        # -(An): reversed mask, desc order
@@ -873,50 +943,32 @@ class CPU:
                     else:
                         self.wr32(addr, v)
                         addr += 4
-            if m == 3:
-                # [C] postincrement MOVEM advances An by the TOTAL
-                # transferred (count*size), not one operand. PM.ROM
-                # EXITTRAP ($392, MOVEM.L (A7)+,D7/A5-6) leaves A7
-                # 8 bytes short otherwise and the following RTE jumps
-                # to garbage.
-                self.a[reg] = addr & 0xFFFFFFFF
         else:
-            if m == 4:                        # -(An): reversed mask, desc order
-                rm = bitrev16(mask)
-                addr = self.a[reg]
-                for i in range(15, -1, -1):
-                    if rm & (1 << i):
-                        addr = (addr - size) & 0xFFFFFFFF
-                        if size == WORD:
-                            v = s16(self.rd16(addr))
-                        else:
-                            v = self.rd32(addr)
-                        if i >= 8:
-                            self.a[i - 8] = v & 0xFFFFFFFF
-                        else:
-                            self.d[i] = v & 0xFFFFFFFF
-                self.a[reg] = addr
-            else:
-                ea = self.ea_resolve(size, m, reg)
-                if ea[0] != 'm':
-                    self._op_illegal(op)
-                    return
-                addr = ea[1]
-                for i in range(16):
-                    if mask & (1 << i):
-                        if size == WORD:
-                            v = s16(self.rd16(addr))
-                            addr += 2
-                        else:
-                            v = self.rd32(addr)
-                            addr += 4
-                        if i >= 8:
-                            self.a[i - 8] = v & 0xFFFFFFFF
-                        else:
-                            self.d[i] = v & 0xFFFFFFFF
-                if m == 3:
-                    # [C] postincrement advances An by the full block
-                    self.a[reg] = addr & 0xFFFFFFFF
+            # Memory-to-register: control or postincrement only;
+            # predecrement and immediate are illegal [C: PRM].
+            if m in (0, 1, 4) or (m == 7 and reg == 4):
+                self._op_illegal(op)
+                return
+            ea = self.ea_resolve(size, m, reg)
+            if ea[0] != 'm':
+                self._op_illegal(op)
+                return
+            addr = ea[1]
+            for i in range(16):
+                if mask & (1 << i):
+                    if size == WORD:
+                        v = s16(self.rd16(addr))
+                        addr += 2
+                    else:
+                        v = self.rd32(addr)
+                        addr += 4
+                    if i >= 8:
+                        self.a[i - 8] = v & 0xFFFFFFFF
+                    else:
+                        self.d[i] = v & 0xFFFFFFFF
+            if m == 3:
+                # [C] postincrement advances An by the full block
+                self.a[reg] = addr & 0xFFFFFFFF
 
     def _op_move_sr_from(self, op, ccr):
         if not ccr and not self.s:
@@ -944,18 +996,23 @@ class CPU:
             self.sr = val
 
     def _op_chk(self, op):
+        # CHK <ea>,Dn: the EA is the signed UPPER BOUND and Dn is the
+        # tested value. N reflects the tested value [C: PRM]. The stacked
+        # return PC is the address after the instruction, not its opcode.
         ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
-        val = self.read_ea(WORD, ea)
+        bound = s16(self.read_ea(WORD, ea))
         reg = (op >> 9) & 7
-        self.n = 1 if val & 0x8000 else 0
-        if s16(val) < 0 or s16(val) > s16(self.d[reg] & 0xFFFF):
-            self.exception(V_CHK, pushed_pc=self.pc - 2)
+        val = s16(self.d[reg] & 0xFFFF)
+        self.n = 1 if val < 0 else 0
+        if val < 0 or val > bound:
+            self.exception(V_CHK)
 
     def _op_lea(self, op):
-        if (op >> 3) & 7 in (0, 1):
+        m, r = (op >> 3) & 7, op & 7
+        if m in (0, 1) or (m == 7 and r == 4):
             self._op_illegal(op)
             return
-        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        ea = self.ea_resolve(LONG, m, r)
         self.a[(op >> 9) & 7] = ea[1] & 0xFFFFFFFF
 
     def _op_tst(self, op):
@@ -967,7 +1024,7 @@ class CPU:
         ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)
         val = self.read_ea(BYTE, ea)
         self._flags_logic(val, 0xFF)
-        self.write_ea(BYTE, ea, val | 0x80)
+        self._wr_ea(BYTE, ea, val | 0x80)
 
     def _op_link(self, op):
         # LINK An,#<displacement>: push An, An = SP, SP -= displacement.
@@ -1034,15 +1091,23 @@ class CPU:
 
     def _op_trapv(self, op):
         if self.v:
-            self.exception(V_TRAPV, pushed_pc=self.pc - 2)
+            self.exception(V_TRAPV)
 
     def _op_jsr(self, op):
-        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        m, r = (op >> 3) & 7, op & 7
+        if m in (0, 1, 3) or (m == 7 and r == 4):
+            self._op_illegal(op)
+            return
+        ea = self.ea_resolve(LONG, m, r)
         self.push32(self.pc)
         self.pc = ea[1] & 0xFFFFFFFF
 
     def _op_jmp(self, op):
-        ea = self.ea_resolve(LONG, (op >> 3) & 7, op & 7)
+        m, r = (op >> 3) & 7, op & 7
+        if m in (0, 1, 3) or (m == 7 and r == 4):
+            self._op_illegal(op)
+            return
+        ea = self.ea_resolve(LONG, m, r)
         self.pc = ea[1] & 0xFFFFFFFF
 
     # ------------------------------------------------------------ group 5
@@ -1079,7 +1144,7 @@ class CPU:
     def _op_scc(self, op):
         cc = (op >> 8) & 0xF
         ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)
-        self.write_ea(BYTE, ea, 0xFF if self.cond(cc) else 0)
+        self._wr_ea(BYTE, ea, 0xFF if self.cond(cc) else 0)
 
     def _op_dbcc(self, op):
         # [C] DBcc's 16-bit displacement is measured from the ADDRESS
@@ -1334,7 +1399,8 @@ class CPU:
         src = self.read_ea(WORD, ea)
         dn = (op >> 9) & 7
         if src == 0:
-            self.exception(V_ZERODIV, pushed_pc=self.pc - 2)
+            self.c = 0
+            self.exception(V_ZERODIV)
             return
         dst = self.d[dn]
         if signed:
@@ -1345,6 +1411,7 @@ class CPU:
             r = num - q * den
             if q > 0x7FFF or q < -0x8000:
                 self.v = 1
+                self.c = 0
                 return
             self.d[dn] = ((r & 0xFFFF) << 16) | (q & 0xFFFF)
             self.z = 1 if q == 0 else 0
@@ -1353,6 +1420,7 @@ class CPU:
             q, r = divmod(dst & 0xFFFFFFFF, src)
             if q > 0xFFFF:
                 self.v = 1
+                self.c = 0
                 return
             self.d[dn] = ((r & 0xFFFF) << 16) | (q & 0xFFFF)
             self.z = 1 if q == 0 else 0
@@ -1434,7 +1502,7 @@ class CPU:
             name = self._MEMSHIFT[(op >> 8) & 7]
             ea = self.ea_resolve(WORD, (op >> 3) & 7, op & 7)
             val = self.read_ea(WORD, ea)
-            self.write_ea(WORD, ea, self._shift_do(name, val, 1, WORD))
+            self._wr_ea(WORD, ea, self._shift_do(name, val, 1, WORD))
             return
         size = S_1OP[(op >> 6) & 3]
         left = op & 0x0100
@@ -1470,7 +1538,11 @@ class CPU:
         width = mask.bit_length() - 1         # 7 / 15 / 31
         w = width + 1                         # 8 / 16 / 32
         if count == 0:
+            # ROXL/ROXR with a zero count clear X [C: PRM]; ROL/ROR leave
+            # X untouched. C/V/N/Z follow the usual logic flags.
             self._flags_logic(val, mask)
+            if name in ('ROXL', 'ROXR'):
+                self.x = 0
             return val
         sb = 1 << width
         if name == 'ASL':

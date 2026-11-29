@@ -64,7 +64,16 @@ MAME's `zx8302_device::rtc_w` is an unimplemented TODO, so Minerva's own
 
 - 68008 clock: 7.5 MHz. Video: 50 Hz. Frame budget: 150000 cycles.
 - RTC: one second per 7.5M emulated clocks.
-- Bus contention: [TBD] measured values to fold into the scheduler.
+- Bus contention: exact stolen-slot ratio [S] (common lore ~50% while
+  the display is active). Implemented as an optional, deterministic
+  RAM-only wait-state model: `QLMachine(ram_contention=0.5)`. The
+  default 0.0 keeps the original ROM-conformance timing calibration.
+- IPC link clock: BAUDX4 (4x selected baud) [C]; opt-in bit-accurate
+  mode at `QLMachine(bit_accurate=True)` clocks link bits at
+  `7.5MHz / (4 * baud)` CPU cycles.
+- MDV tape clock: two tracks shift one bit per 100 kHz tick, eight
+  ticks per byte pair (80 us) [C: MAME microdrv.cpp]; the default
+  pair-stepped model scales this for the CPU's bus-slot-only timing.
 
 ## ZX8301 display [C]
 
