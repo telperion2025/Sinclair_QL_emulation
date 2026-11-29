@@ -33,8 +33,23 @@
 - Headless `QLMachine.type_line` delivered (milestone 33).
 
 ## M-D — Storage
-- [ ] Confirm sector layout; QDOS reads a real .mdv dump
-- [ ] mdvtool sector-level extract/inject
+- [x] Sector layout/container pinned (milestone 35); QDOS reads a
+      synthesized .mdv through the real bitstream path (milestones
+      37/38: DIR, LOAD, boot-from-MDV)
+- [x] Machine-level load of a real archive dump (milestone 39):
+      `resources/mdv/ABA245.mdv` bundled (md5-pinned);
+      `repair_image()` normalises FS-tool dumps on `attach_mdv()`
+      (checksums to the ROM law + blank-tail formatting with the
+      medium's name/random id); `mdvtool repair`/`info`
+- [ ] ROM-level read of a FULL real tape (DIR/LOAD on ABA245.mdv
+      through the bitstream path): DEFERRED to milestone 40+. At 6000
+      frames the ROM still does not settle on the 255-sector real
+      image, although the tape model syncs all 255 sectors and gap
+      edges fire - the remaining gap is the ROM serve's sector-accept
+      logic on real scattered data, not the bitstream layer
+      [S: docs/ql/mdv-format.md]
+- [ ] mdvtool sector-level extract/inject (info/create/repair done)
+- [ ] MDV write path: SAVE/FORMAT, erase/write pulses (milestones 40+)
 
 ## M-E — Accuracy
 - [ ] Bus contention model (config knob exists: `QLMachine(contention=)`)

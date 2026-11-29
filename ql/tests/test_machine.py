@@ -731,29 +731,66 @@ class TestMDVLoad(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.attach_mdv(b'\x00' * 1000)
 
-    @unittest.skipUnless(
-        os.environ.get('QL_MDV_DUMP') and
-        os.path.exists(os.environ['QL_MDV_DUMP']),
-        'set QL_MDV_DUMP=<path to a real .mdv dump>')
     def test_real_dump_loads(self):
-        """Opt-in: load a real archive dump (e.g. ABA245.mdv, 174,930
-        bytes, medium ABA_2.45) through the machine attach path."""
-        with open(os.environ['QL_MDV_DUMP'], 'rb') as f:
+        """Milestone 39: load the bundled real archive dump
+        (resources/mdv/ABA245.mdv, 174,930 bytes, medium ABA_2.45,
+        md5-pinned) through the machine attach path. QL_MDV_DUMP
+        overrides the dump path."""
+        path = os.environ.get('QL_MDV_DUMP') or os.path.join(
+            os.path.dirname(__file__), '..', '..', 'resources', 'mdv',
+            'ABA245.mdv')
+        with open(path, 'rb') as f:
             data = f.read()
+        self.assertEqual(hashlib.md5(data).hexdigest(),
+                         'e87917e2b7d5a645335b01de389ed316')
+        # raw dump: FS-tool caveat, not all sectors ROM-valid yet
+        raw = MicrodriveCartridge(data)
+        raw_ok = sum(1 for n in range(SECTORS) if raw.data_ck_ok(n))
+        self.assertEqual(raw_ok, 215)          # [S: docs/ql/mdv-format.md]
+        # attach repairs to the ROM law by default
         m = QLMachine()
         m.attach_mdv(data)
         cart = m.zx8302.mdv.cart
         self.assertEqual(len(cart.data), IMAGE_BYTES)
-        self.assertNotEqual(cart.medium_name(0), '')
-        ok = sum(1 for n in range(SECTORS) if cart.data_ck_ok(n))
-        # Real FS-tool dumps: ~215/255 valid, the rest carry the
-        # FS-tool caveat [S: docs/ql/mdv-format.md]
-        self.assertGreater(ok, 100)
+        self.assertEqual(cart.medium_name(0), 'ABA_2.45')
+        # repair also formats the blank tail (40 unformatted sectors)
+        # as free sectors, so after attach every sector is ROM-valid
+        ok = sum(1 for n in range(SECTORS)
+                 if cart.data_ck_ok(n) and cart.blk_ck_ok(n))
+        self.assertEqual(ok, SECTORS)
         # Sector numbers are scattered: many distinct values in tape order
         nums = {cart.sector_number(n) for n in range(SECTORS)}
         self.assertGreater(len(nums), 100)
         # The scattered lookup finds a known sector
         self.assertIsNotNone(cart.sector_at(0))
+        # repair=False keeps the raw image
+        m2 = QLMachine()
+        m2.attach_mdv(data, repair=False)
+        self.assertEqual(
+            sum(1 for n in range(SECTORS)
+                if m2.zx8302.mdv.cart.data_ck_ok(n)), 215)
+
+    def test_repair_image(self):
+        from ql.sys.mdv import repair_image, build_sector, BLK_CK, DAT_CK
+        img = bytearray(build_sector(number=7, name='t', file_no=2,
+                                     block=1, data=b'hello'))
+        img += bytearray(build_sector(number=8, name='t'))
+        # corrupt both checksums of sector 0
+        img[BLK_CK] ^= 0xFF
+        img[DAT_CK] ^= 0xFF
+        cart = MicrodriveCartridge(bytes(img))
+        self.assertFalse(cart.blk_ck_ok(0))
+        self.assertFalse(cart.data_ck_ok(0))
+        fixed, n = repair_image(bytes(img))
+        self.assertEqual(n, 2)
+        cart2 = MicrodriveCartridge(fixed)
+        self.assertTrue(cart2.blk_ck_ok(0))
+        self.assertTrue(cart2.data_ck_ok(0))
+        self.assertTrue(cart2.blk_ck_ok(1))
+        # idempotent on a valid image
+        again, n2 = repair_image(fixed)
+        self.assertEqual(again, fixed)
+        self.assertEqual(n2, 2)
 
     def test_no_motor_idle(self):
         cart = MicrodriveCartridge()

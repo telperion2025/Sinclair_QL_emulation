@@ -45,16 +45,26 @@ class QLMachine:
         self._trace = None
 
     # ------------------------------------------------------------- MDV
-    def attach_mdv(self, data):
+    def attach_mdv(self, data, repair=True):
         """Insert a .mdv cartridge image (raw bytes, 255 x 686) into
         drive 1 [C: container format pinned in ql/sys/mdv.py]. Replaces
         the empty drive attached at construction. The ROM sees the
         cartridge through the ZX8302 MDV data registers (0x18022 /
         0x18023) once it selects the drive via the pc_mctrl chain.
-        """
-        from ql.sys.mdv import MicrodriveCartridge, Microdrive
-        cart = MicrodriveCartridge(data) if not isinstance(
-            data, MicrodriveCartridge) else data
+
+        repair=True (default) rewrites block-header/data checksums to
+        the ROM law on load, so archive dumps written by FS-level tools
+        (which keep stale format-time checksums) still read through the
+        ROM's verified bitstream path [S: docs/ql/mdv-format.md FS-tool
+        caveat, verified on ABA245.mdv]. Pass repair=False for a raw
+        sector-exact image."""
+        from ql.sys.mdv import MicrodriveCartridge, Microdrive, repair_image
+        if not isinstance(data, MicrodriveCartridge):
+            if repair:
+                data, _ = repair_image(data)
+            cart = MicrodriveCartridge(data)
+        else:
+            cart = data
         self.zx8302.mdv = Microdrive(cart)
         self.zx8302.mdv.cycles_fn = lambda: self.cpu.cycles
 
