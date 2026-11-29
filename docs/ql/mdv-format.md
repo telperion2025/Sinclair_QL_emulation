@@ -178,8 +178,17 @@ prints after the wait, nothing typed).
   dd_mdvop directory search -> ut_cstr name match) and the boot
   file's command lines execute (slow test
   `test_boot_file_executes`).
-- Loading a REAL dump (e.g. `ABA245.mdv`) through the same path is
-  milestone 36/39 territory; the FS-tool caveat above applies.
+- Loading a REAL dump (milestone 39, machine level DONE): the bundled
+  `resources/mdv/ABA245.mdv` (medium ABA_2.45, md5
+  e87917e2b7d5a645335b01de389ed316, provenance in
+  `resources/mdv/README.md`) loads via `QLMachine.attach_mdv()`.
+  `repair_image()` (ql/sys/mdv.py) normalises FS-tool dumps on attach
+  (default `repair=True`): rewrites block-header/data checksums to the
+  ROM law and formats the blank tail (positions without a header sync,
+  which a real FORMAT never leaves) as free sectors carrying the
+  medium's own name+random id [C: md/serve.asm chk_med compares both],
+  assigned the unused sector numbers. After repair all 255 sectors are
+  ROM-valid. ROM-level DIR/LOAD of the real dump: in progress.
 - `ql/tools/mdvtool.py` creates and inspects images (per-sector
   header fields + data-checksum validation).
 - Bit-level GAP/preamble timing, erase/write pulses, MDV bitstream

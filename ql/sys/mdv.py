@@ -126,6 +126,67 @@ def store_le16(data, off, value):
     data[off + 1] = (value >> 8) & 0xFF
 
 
+def repair_image(data):
+    """Normalise a raw archive dump into a ROM-readable image [S:
+    docs/ql/mdv-format.md FS-tool caveat, verified on ABA245.mdv]:
+
+    1. Sectors with no header sync (blank tail left by FS-level tools,
+       which a real FORMAT never leaves - every sector on a formatted
+       cartridge has a header) are formatted as free sectors (st_free
+       block, valid checksums), assigned the unused sector numbers so
+       the scattered-number map stays consistent. Without this the
+       tape model presents one long erased gap (up to 40 x 378 pairs)
+       that the ROM's sector search cannot cross within its timeout.
+    2. Block-header and data checksums of all structured sectors are
+       rewritten to the ROM law (seed 0x0F0F, LSB first) [C:
+       md/read.asm]; FS-tool images keep format-time block-header
+       checksums on rewritten sectors and would fail the ROM's
+       bitstream read. The sector-header checksum is left untouched
+       (the ROM never verifies it).
+
+    Returns (bytes, n_sectors_touched). Idempotent on images that
+    already obey the ROM law."""
+    data = bytearray(data)
+    n = len(data) // SECTOR_BYTES
+    used = set()
+    blanks = []
+    name = 'mdv1_'
+    random_id = b'\x12\x34'
+    for p in range(n):
+        off = p * SECTOR_BYTES
+        if data[off + HDR_SYNC] == 0xFF and data[off + HDR_SYNC + 1] == 0xFF:
+            used.add(data[off + H_SECTOR])
+            if p == 0 or name == 'mdv1_':
+                name = bytes(data[off + H_NAME:off + H_NAME + 10]).decode(
+                    'ascii', 'replace').rstrip(' ') or name
+                random_id = bytes(data[off + H_RANDOM:off + H_RANDOM + 2])
+        else:
+            blanks.append(p)
+    fixed = 0
+    if blanks:
+        missing = [s for s in range(256) if s not in used]
+        for p in blanks:
+            secno = missing[fixed % len(missing)] if missing else 0
+            # the serve's medium check compares name AND the 2 random
+            # bytes [C: md/serve.asm chk_med], so blank sectors must
+            # carry the medium's own name+random id
+            data[p * SECTOR_BYTES:(p + 1) * SECTOR_BYTES] = build_sector(
+                number=secno, name=name, file_no=ST_FREE, block=0,
+                data=b'\xAA' * 512, random_id=random_id)
+            fixed += 1
+    for p in range(n):
+        off = p * SECTOR_BYTES
+        if data[off + HDR_SYNC] != 0xFF or data[off + HDR_SYNC + 1] != 0xFF:
+            continue                      # still unformatted: fully erased
+        if data[off + BLK_SYNC] == 0xFF and data[off + BLK_SYNC + 1] == 0xFF:
+            store_le16(data, off + BLK_CK,
+                       checksum(data[off + BLK_HEADER:off + BLK_CK]))
+            store_le16(data, off + DAT_CK,
+                       checksum(data[off + DATA:off + DAT_CK]))
+            fixed += 1
+    return bytes(data), fixed
+
+
 def build_sector(number=0, name='mdv1_', data=b'', file_no=ST_FREE,
                  block=0x00, random_id=b'\x12\x34'):
     """Build one fully valid 686-byte sector (tape order position)
@@ -216,6 +277,13 @@ class MicrodriveCartridge:
         mv = self.raw_sector(n)
         want = checksum(mv[DATA:DAT_CK])
         return read_le16(self.data, n * SECTOR_BYTES + DAT_CK) == want
+
+    def blk_ck_ok(self, n):
+        """True if position n's block-header checksum matches the ROM's
+        law 0x0F0F + file + block [C: md/read.asm]."""
+        mv = self.raw_sector(n)
+        want = checksum(mv[BLK_HEADER:BLK_CK])
+        return read_le16(self.data, n * SECTOR_BYTES + BLK_CK) == want
 
 
 # QDOS filesystem structures on an MDV medium [C: Minerva inc/md,
