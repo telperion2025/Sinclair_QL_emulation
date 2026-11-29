@@ -5,11 +5,14 @@ headless front-end still works. Keyboard events map through the
 ql.sys.keyboard chord model (printables hold until KEYUP so host
 auto-repeat is irrelevant — host repeat is disabled); the display
 follows the ZX8301 mode and re-sizes when the mode changes (MODE 8).
-Audio: the IPC speaker bit drives ql.audio.mixer when available.
+Audio: one frame of the IPC buzzer waveform (ql.audio.mixer, 8-bit
+unsigned mono at 44100 Hz) is queued to pygame.mixer when the module
+can be initialised; any mixer failure degrades to silent running [S].
 """
 
 import sys
 
+from ql.audio.mixer import SAMPLE_RATE
 from ql.sys.qlbus import QLMachine
 from ql.sys.rom import load_rom
 
@@ -23,12 +26,34 @@ def _norm_key_name(name):
     return name
 
 
+def _init_audio(pg):
+    """Best-effort pygame.mixer setup for the buzzer waveform.
+
+    The mixer renders unsigned 8-bit mono at 44100 Hz [C/S:
+    ql.audio.mixer]; pygame.mixer must be initialised with the same
+    format or Sound(buffer=) misinterprets the bytes. Returns a
+    play(chunk) callable, or None when audio is unavailable (no
+    mixer module, init failure, headless CI) — the loop then runs
+    silently [S].
+    """
+    try:
+        mixer = pg.mixer
+        mixer.pre_init(SAMPLE_RATE, 8, 1, 512)
+        mixer.init()
+        def play(chunk):
+            mixer.Sound(buffer=chunk).play()
+        return play
+    except Exception:
+        return None
+
+
 def run_loop(m, pg, scale=1, max_frames=None, event_source=None):
     """The display/keyboard loop, separated from main() so tests can
     drive it with a stub pygame (the stub only needs the attributes
     touched here: display.set_mode/flip, event.get, image.frombuffer,
     transform.scale, time.Clock, key.set_repeat/key.name, QUIT/
-    KEYDOWN/KEYUP/K_F12 constants).
+    KEYDOWN/KEYUP/K_F12 constants; a pg.mixer is optional — a missing
+    or failing mixer just runs silent).
 
     Printable KEYDOWNs are pressed as chords and HELD until the
     matching KEYUP; other keys map through HOST_KEYS. QUIT and F12
@@ -37,6 +62,7 @@ def run_loop(m, pg, scale=1, max_frames=None, event_source=None):
     """
     kb = m.keyboard
     pg.key.set_repeat()                    # disable host auto-repeat
+    audio = _init_audio(pg)                # buzzer playback, or None
     clock = pg.time.Clock()
     chords = {}                            # ev.key -> chord token
     screen = None
@@ -65,6 +91,10 @@ def run_loop(m, pg, scale=1, max_frames=None, event_source=None):
         if not running:
             break
         w, h, fb = m.run_frame()
+        if audio is not None:
+            chunk = getattr(m, 'audio_chunk', b'')
+            if chunk:
+                audio(chunk)
         new_size = (w * scale, h * scale)
         if new_size != size:               # MODE 4/8 mode change
             size = new_size

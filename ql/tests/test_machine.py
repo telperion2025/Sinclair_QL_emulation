@@ -15,6 +15,7 @@ from ql.sys.mdv import (MicrodriveCartridge, Microdrive, SECTOR_BYTES,
                         checksum, read_le16, store_le16, build_sector,
                         PAIR_CYCLES, PAIRS_PER_SECTOR, ST_MAP, ST_FREE)
 from ql.sys.qlbus import QLMachine, CYCLES_PER_FRAME
+from ql.audio.mixer import SAMPLES_PER_FRAME
 from ql.m68k.core import CPU
 
 
@@ -1121,6 +1122,28 @@ class TestMinervaBootEcho(unittest.TestCase):
         self.assertTrue(m.ipc.sound_on,
                         'BEEP 100,60 did not set the IPC speaker '
                         '(no inso_cmd reached the 8049)')
+        # Milestone 41: the sounding speaker must render an AUDIBLE
+        # waveform. A ROM BEEP is SHORT (its IPCOM duration lands
+        # under one 20ms frame [S: 'beep 100,10000' programs
+        # duration 100 = 7.2ms], so the chunk that carries the
+        # waveform is one of the frames rendered WHILE it sounds,
+        # not the chunk after type_line returns. Spy on the mixer
+        # render to collect every chunk the front-end would queue.
+        chunks = []
+        orig_render = m.audio.render
+
+        def spy(n):
+            chunk = orig_render(n)
+            chunks.append(chunk)
+            return chunk
+        m.audio.render = spy
+        m.type_line('beep 100,10000')
+        self.assertTrue(m.ipc.sound_on,
+                        'BEEP 100,10000 did not set the IPC speaker')
+        loud = [c for c in chunks if any(s != 128 for s in c)]
+        self.assertTrue(loud,
+                        'speaker is on but no rendered chunk carries '
+                        'the waveform')
         m.type_line('beep')                     # no params: kill only
         self.assertFalse(m.ipc.sound_on,
                          'bare BEEP did not kill the sound '
@@ -1343,11 +1366,13 @@ class TestPygameFrontendSmoke(unittest.TestCase):
                 276: 'left arrow', 13: 'return'}.get(k, chr(k)))
         return pg
 
-    def _run(self, events_by_frame, frames=40, scale=1):
+    def _run(self, events_by_frame, frames=40, scale=1, mixer=None):
         """Run pygame_fe.main under the stub pygame; returns
         (exit_code, machine, blits)."""
         blits = []
         pg = self._stub_pygame(blits)
+        if mixer is not None:
+            pg.mixer = mixer
         evs = list(events_by_frame)
 
         def event_source():
@@ -1404,6 +1429,42 @@ class TestPygameFrontendSmoke(unittest.TestCase):
         code, m, blits = self._run([[quit_ev]], frames=100)
         self.assertEqual(code, 0)
         self.assertEqual(len(blits), 0)   # quit before any frame
+
+    def test_audio_chunk_queued_to_mixer(self):
+        # Milestone 41: the buzzer waveform frame the machine renders
+        # (ql.audio.mixer, 8-bit unsigned mono, one frame per run_frame)
+        # is queued to pygame.mixer — pre_init/init with the mixer's
+        # own format, then Sound(buffer=chunk).play() each frame.
+        import types
+        sounds = []
+
+        class Sound:
+            def __init__(self, buffer=b''):
+                sounds.append(bytes(buffer))
+
+            def play(self):
+                pass
+
+        mixer = types.SimpleNamespace(
+            pre_init=lambda *a: None, init=lambda: None,
+            Sound=Sound)
+        code, m, blits = self._run([], frames=3, mixer=mixer)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(blits), 3)
+        self.assertEqual(len(sounds), 3)          # one chunk per frame
+        for chunk in sounds:
+            self.assertEqual(len(chunk), SAMPLES_PER_FRAME)
+
+    def test_mixer_failure_runs_silent(self):
+        # Missing or failing mixer audio must never kill the loop.
+        import types
+        def boom():
+            raise RuntimeError('no audio device')
+        mixer = types.SimpleNamespace(
+            pre_init=lambda *a: None, init=boom)
+        code, m, blits = self._run([], frames=3, mixer=mixer)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(blits), 3)           # loop survived
 
 
 @unittest.skipUnless(os.environ.get('QL_SLOW_TESTS'),

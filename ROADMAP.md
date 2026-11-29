@@ -34,7 +34,13 @@
       Human interactive shakedown on real hardware: still to do.
 - [x] IPC speaker: functional model verified at ROM level (SuperBASIC
       BEEP sends kiso_cmd/inso_cmd over the 2-wire link, status
-      reports ipc..so) [C]; audible waveform generation [TBD]
+      reports ipc..so) [C]; audible waveform generation DONE
+      (milestone 41): ql.audio/mixer.py renders the IPCOM sound
+      parameters as a deterministic square wave (8-bit unsigned mono
+      at 44100 Hz, one chunk per 50 Hz frame), the pygame front-end
+      queues each frame to pygame.mixer (missing/failing mixer runs
+      silent), and a slow ROM test proves BEEP 100,60 sounds the
+      speaker and bare BEEP kills it [C]
 - Headless `QLMachine.type_line` delivered (milestone 33).
 
 ## M-D — Storage
@@ -47,7 +53,9 @@
 
 ## Conventions
 - Python 3, stdlib-only core and tests; pygame optional.
-- Never commit ROM or cartridge images; md5-verify user ROMs.
+- ROM/cartridge images may be committed when provenance and md5 are
+  documented (roms/ROM_README.md, resources/mdv/README.md); verify
+  md5s on restore.
 - No wrapping MAME/other emulators: they are used as port-semantics
   documentation sources only.
 - [C]/[S]/[TBD] confidence marks in all docs; never guess past TBD.
