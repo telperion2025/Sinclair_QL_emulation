@@ -188,7 +188,11 @@ prints after the wait, nothing typed).
   which a real FORMAT never leaves) as free sectors carrying the
   medium's own name+random id [C: md/serve.asm chk_med compares both],
   assigned the unused sector numbers. After repair all 255 sectors are
-  ROM-valid. ROM-level DIR/LOAD of the real dump: in progress.
+  ROM-valid. ROM-level DIR/LOAD of the full real dump is DEFERRED to
+  milestone 40+ (ROADMAP M-D): at 6000 frames the ROM still does not
+  settle on the 255-sector image, though the tape model syncs all 255
+  sectors - the gap is the serve's sector-accept logic, not the
+  bitstream layer.
 - `ql/tools/mdvtool.py` creates and inspects images (per-sector
   header fields + data-checksum validation).
 - Bit-level GAP/preamble timing, erase/write pulses, MDV bitstream
