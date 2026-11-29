@@ -39,8 +39,11 @@ python3 -m ql.frontends.headless --rom resources/minerva197.rom --frames 100 --p
 # interactive (optional pygame)
 python3 -m ql.frontends.pygame_fe --rom resources/minerva197.rom
 
-# tests (no ROM needed; a fake ROM is used for boot smoke tests)
+# tests (fast suite; no ROM needed, a fake ROM is used for boot smoke tests)
 python3 -m unittest discover -s ql/tests -t .
+
+# ROM conformance suite (Minerva 1.98a1 is bundled in roms/, GPL)
+QL_SLOW_TESTS=1 python3 -m unittest discover -s ql/tests -t .
 ```
 
 ## Layout
@@ -76,7 +79,9 @@ A copyright notice and geographic-use disclaimer for the ROM images in
 TL;DR: Sinclair ROMs (JS/JM/PM/AH) are cleared for use in Europe (North-American
 use rights: Holmgren/Davis); **Minerva is licence-clear worldwide and is the
 recommended ROM for this emulator**, especially outside Europe.
-The ROM binaries are not needed to build or run the test suite.
+The fast test suite needs no ROM binaries; **Minerva 1.98a1 (GPL) is bundled
+at `roms/Minerva_1.98a1.bin`**, so the slow ROM conformance suite
+(`QL_SLOW_TESTS=1`) runs from a fresh clone.
 
 ## ROM and disk-image policy
 

@@ -9,16 +9,18 @@
 - [x] 70 tests green (CPU + machine layers)
 
 ## M-B — ROM boot conformance (Phase A COMPLETE 2026-11-28)
-- [x] Working ROM: Minerva 1.98a1 (user-supplied, md5 verified
-      42b8fbd18b0efe5b6c6072929887b053, per `roms/ROM_README.md`);
-      the original JS `roms/ql_jm.rom` is still unpinned [TBD]
+- [x] Working ROM: Minerva 1.98a1 **bundled at `roms/Minerva_1.98a1.bin`**
+      (GPL freeware; md5 verified 42b8fbd18b0efe5b6c6072929887b053,
+      per `roms/ROM_README.md`); the original JS `roms/ql_jm.rom`
+      is still unpinned [TBD]
 - [x] Boot reaches the SuperBASIC prompt (34 boot frames + 528-frame
       F1-F4 wait + MDV not-found path), screen RAM echoes typed keys
-- [x] ROM conformance regression suite: 7 opt-in slow tests
-      (`QL_SLOW_TESTS=1`), all green: typed-key echo, ENTER executes a
+- [x] ROM conformance regression suite: opt-in slow tests
+      (`QL_SLOW_TESTS=1`, ROM bundled so they run from a fresh clone),
+      all green: typed-key echo, ENTER executes a
       line, SHIFT typing, Ctrl+C queue-switch, CTRL+SPACE break event,
       EDIT recalls a program line (console capture via font reads),
-      BEEP drives the IPC speaker (kiso/inso). Fast suite: 160 tests.
+      BEEP drives the IPC speaker (kiso/inso). Fast suite: 173 tests.
 - Phase A acceptance run 2026-11-28: 160 fast + 7/7 slow green
       (checked out from HEAD, ~474 s of ROM boots).
 
@@ -40,7 +42,10 @@
 
 ## Conventions
 - Python 3, stdlib-only core and tests; pygame optional.
-- Never commit ROM or cartridge images; md5-verify user ROMs.
+- ROM/disk images may be committed for development (README policy;
+  presumed abandonware); md5-verify all ROMs. Minerva 1.98a1 (GPL
+  freeware) is bundled at `roms/Minerva_1.98a1.bin`
+  (provenance in `roms/ROM_README.md`).
 - No wrapping MAME/other emulators: they are used as port-semantics
   documentation sources only.
 - [C]/[S]/[TBD] confidence marks in all docs; never guess past TBD.
