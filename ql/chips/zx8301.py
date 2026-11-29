@@ -38,12 +38,15 @@ _PALETTE_BYTES = tuple(bytes(rgb) for rgb in PALETTE)
 def _build_mode4_lut():
     """Word -> 24 bytes of RGB: the 8 planar pixels, plane MSB first.
 
+    MODE 4 is a FOUR-colour mode: green-plane bit = green, red-plane
+    bit = red, both bits = WHITE [C: ZX8301; QL MODE 4 colour law].
     Precomputing all 65536 words means a whole 128-byte screen row
     expands with a single join over the table instead of a per-pixel
     Python loop (~131k iterations per MODE 4 frame otherwise).
     """
     lut = []
     palette = _PALETTE_BYTES
+    mode4 = (palette[0], palette[1], palette[2], palette[4])
     for word in range(0x10000):
         t1, t2 = word & 0xFF, word >> 8
         chunk = bytearray()
@@ -51,7 +54,7 @@ def _build_mode4_lut():
             shift = 7 - k
             green = (t1 >> shift) & 1
             red = (t2 >> shift) & 1
-            chunk += palette[(green << 2) | (red << 1) | (green & red)]
+            chunk += mode4[(red << 1) | green]
         lut.append(bytes(chunk))
     return lut
 

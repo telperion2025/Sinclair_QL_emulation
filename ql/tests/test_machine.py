@@ -150,6 +150,13 @@ class TestZX8302(unittest.TestCase):
         seen = []
         zx.tx_sink = seen.append
         zx.tx_byte(0x41)
+        # SER transmit holds the buffer until the 11-bit frame drains
+        # at the selected baud rate [C: MAME zx8302 data_w]: no
+        # interrupt, no sink byte before the frame completes
+        self.assertEqual(seen, [])
+        self.assertEqual(zx.irq_pending & INT_TRANSMIT, 0)
+        # 11 bits at 19200 baud ~= 4300 cycles at 7.5MHz
+        zx.advance(5000, 7500000)
         self.assertEqual(seen, [0x41])
         self.assertEqual(zx.irq_pending & INT_TRANSMIT, INT_TRANSMIT)
 
@@ -162,14 +169,24 @@ class TestZX8301(unittest.TestCase):
     def test_mode4_render(self):
         zx, ram = self.make()
         zx.write_ctrl(0x00)               # mode 4, on, base 0x20000
-        ram[0] = 0b00011011               # pixels 0,1,2,3
         w, h, fb = zx.render()
         self.assertEqual((w, h), (MODE4_W, MODE4_H))
-        # pixel 0 = colour 0 (black), pixel 3 = colour 3 (blue)
-        p0 = fb[0:3]
-        p3 = fb[9:12]
-        self.assertEqual(p0, b'\x00\x00\x00')
-        self.assertEqual(p3, b'\x00\x00\xff')
+        # MODE 4 is PLANAR [C: this bit-accurate renderer]: a word
+        # holds 8 pixels, low byte = green plane, high byte = red
+        # plane, pixel k = bit 7-k of each plane, MSB first; MODE 4
+        # is a 4-colour mode (black/green/red/white) so both planes
+        # set displays WHITE [C: ZX8301 MODE 4 colour law].
+        ram[0] = 0b10000000              # pixel 0: green plane
+        ram[1] = 0b10000000               # pixel 0: red plane -> white
+        w, h, fb = zx.render()
+        self.assertEqual(fb[0:3], b'\xff\xff\xff')
+        ram[1] = 0                        # green only
+        w, h, fb = zx.render()
+        self.assertEqual(fb[0:3], b'\x00\xff\x00')
+        ram[0] = 0
+        ram[1] = 0b10000000               # red only
+        w, h, fb = zx.render()
+        self.assertEqual(fb[0:3], b'\xff\x00\x00')
 
     def test_display_off_blank(self):
         zx, _ = self.make()
@@ -272,17 +289,25 @@ class TestIPC(unittest.TestCase):
 
     def test_status_key_held(self):
         self.ipc.press('A')
+        # bit3 is the DEBOUNCED held-key flag: the IPC latches it only
+        # after repeat-delay worth of stable scans [C: firmware
+        # $562-$5BD], so advance the per-frame tick first
+        for _ in range(26):
+            self.ipc.advance()
         self._send_nibble(1)
         bits = self._read_bits(8)
-        # bit0 (ipc..kb, last bit on the wire) set; bit3 (key held) set
+        # bit0 (ipc..kb, last bit on the wire) set; bit3 (held) set
         self.assertEqual(bits[-1], 1)
         self.assertEqual(bits[-4], 1)
 
     def test_keyboard_read_delivers_keydef(self):
         self.ipc.press('A')
         self._send_nibble(8)                     # read keyboard
-        count = self._read_bits(4)               # nibble: held + count
-        self.assertEqual(count, [1, 0, 0, 1])     # held, count = 1
+        count = self._read_bits(4)               # nibble: repeat + count
+        # the first nibble is (count & 7) | (repeat_key << 3) -- bit 3
+        # is the REPEAT flag, NOT a generic "key held" bit
+        # [C: firmware $24D-$25B]
+        self.assertEqual(count, [0, 0, 0, 1])     # no repeat, count = 1
         sca = self._read_bits(4)
         self.assertEqual(sca, [0, 0, 0, 0])       # no modifiers, not lost
         code = self._read_bits(8)
@@ -293,7 +318,7 @@ class TestIPC(unittest.TestCase):
         # queue now empty: next read reports count 0
         self._send_nibble(8)
         count = self._read_bits(4)
-        self.assertEqual(count, [1, 0, 0, 0])     # still held, count 0
+        self.assertEqual(count, [0, 0, 0, 0])     # no repeat, count 0
 
     def test_keyboard_shift_in_sca(self):
         self.ipc.press('SHIFT')
@@ -307,12 +332,14 @@ class TestIPC(unittest.TestCase):
     def test_keyrow_read(self):
         self.ipc.press('SHIFT')
         self._send_nibble(9)                     # keyrow command
-        self._send_nibble(0)                     # row 0 (modifier row)
+        # param n drives P1 bit n, i.e. KEYROW row 7-n [C: ipcmd];
+        # SHIFT is KEYROW row 0 bit 0, so the modifier row is param 7
+        self._send_nibble(7)
         bits = self._read_bits(8)
         val = 0
         for b in bits:
             val = (val << 1) | b
-        self.assertEqual(val, 0x01)              # SHIFT at bit 0
+        self.assertEqual(val, 0x01)              # raw P0: SHIFT at bit 0
 
     def test_test_command_echoes(self):
         self._send_nibble(15)
@@ -1241,11 +1268,11 @@ def _try_import_pygame():
 
 class TestPygameFrontendSmoke(unittest.TestCase):
     """Milestone 40: the pygame front-end's display/keyboard loop,
-    driven through its test seams (event_get / max_frames). A stub
-    pygame module proves the loop wiring (events -> keyboard mapping,
-    run_frame -> surface blit pipeline) without the real library
-    [S]; the real-pygame run is a local-shakedown item (works with
-    the SDL dummy driver, gated below)."""
+    driven through its test seams (event_source / max_frames). A stub
+    pygame module proves main()'s wiring (chord-model events ->
+    keyboard, run_frame -> surface blit pipeline) without the real
+    library [S]; the real-pygame run is a local-shakedown item (works
+    with the SDL dummy driver, gated below)."""
 
     ROM = os.path.join(os.path.dirname(__file__), '..', '..',
                        'roms', 'Minerva_1.98a1.bin')
@@ -1299,7 +1326,7 @@ class TestPygameFrontendSmoke(unittest.TestCase):
         pg.init = lambda: None
         pg.quit = lambda: None
         pg.QUIT, pg.KEYDOWN, pg.KEYUP = 12, 2, 3
-        pg.K_ESCAPE = 27
+        pg.K_ESCAPE, pg.K_F12 = 27, 4
         pg.K_LEFT, pg.K_RETURN = 276, 13
         disp = types.SimpleNamespace(
             set_mode=lambda wh: Screen(), set_caption=lambda t: None,
@@ -1310,8 +1337,10 @@ class TestPygameFrontendSmoke(unittest.TestCase):
         pg.image = types.SimpleNamespace(
             frombuffer=lambda fb, wh, fmt: Surf((fb, wh)))
         pg.transform = types.SimpleNamespace(scale=lambda s, wh: s)
-        pg.key = types.SimpleNamespace(name=lambda k: {
-            276: 'left arrow', 13: 'return'}.get(k, chr(k)))
+        pg.key = types.SimpleNamespace(
+            set_repeat=lambda *a: None,
+            name=lambda k: {
+                276: 'left arrow', 13: 'return'}.get(k, chr(k)))
         return pg
 
     def _run(self, events_by_frame, frames=40, scale=1):
@@ -1321,7 +1350,7 @@ class TestPygameFrontendSmoke(unittest.TestCase):
         pg = self._stub_pygame(blits)
         evs = list(events_by_frame)
 
-        def event_get():
+        def event_source():
             return evs.pop(0) if evs else []
         import types, sys as _sys
         self.machines.clear()
@@ -1329,7 +1358,8 @@ class TestPygameFrontendSmoke(unittest.TestCase):
         try:
             code = self.fe.main(['--rom', self.ROM, '--scale',
                                  str(scale)],
-                                event_get=event_get, max_frames=frames)
+                                event_source=event_source,
+                                max_frames=frames)
         finally:
             _sys.modules.pop('pygame', None)
         return code, (self.machines[0] if self.machines else None), blits
@@ -1357,18 +1387,23 @@ class TestPygameFrontendSmoke(unittest.TestCase):
         self.assertEqual(len(blits), 10)
         fb, (w, h) = blits[0][0]
         self.assertEqual(len(fb), w * h * 3)
-        # keyboard mapping through the seams
-        self.assertIn(('type_char', 'p'), m.calls)
+        # keyboard mapping through the seams: printables go through
+        # the chord model (press_chord -> key_down of the base key,
+        # released by the matching KEYUP)
+        self.assertIn(('key_down', 'P'), m.calls)
+        self.assertIn(('key_up', 'P'), m.calls)
         self.assertIn(('key_down', 'left'), m.calls)    # normalised!
         self.assertIn(('key_up', 'left'), m.calls)
         self.assertIn(('key_down', 'return'), m.calls)  # HOST_KEYS
 
-    def test_esc_quits_early(self):
+    def test_f12_quits_immediately(self):
+        # QUIT/F12 stop the loop BEFORE the frame renders (the QL ESC
+        # key is a real typing key and must NOT quit)
         import types
-        quit_ev = types.SimpleNamespace(type=2, key=27, unicode='')
+        quit_ev = types.SimpleNamespace(type=2, key=4, unicode='')
         code, m, blits = self._run([[quit_ev]], frames=100)
         self.assertEqual(code, 0)
-        self.assertEqual(len(blits), 1)   # one frame then exit
+        self.assertEqual(len(blits), 0)   # quit before any frame
 
 
 @unittest.skipUnless(os.environ.get('QL_SLOW_TESTS'),

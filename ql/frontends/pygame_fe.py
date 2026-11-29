@@ -1,9 +1,11 @@
 """Pygame front-end (soft dependency). [S]
 
 The emulator core is stdlib-only; pygame is optional. If missing, the
-headless front-end still works. Keyboard events map through
-ql.sys.keyboard; the display shows the ZX8301 framebuffer scaled 1x.
-Audio: the IPC speaker bit drives a square-wave generator [TBD].
+headless front-end still works. Keyboard events map through the
+ql.sys.keyboard chord model (printables hold until KEYUP so host
+auto-repeat is irrelevant — host repeat is disabled); the display
+follows the ZX8301 mode and re-sizes when the mode changes (MODE 8).
+Audio: the IPC speaker bit drives ql.audio.mixer when available.
 """
 
 import sys
@@ -21,15 +23,71 @@ def _norm_key_name(name):
     return name
 
 
-def main(argv=None, *, event_get=None, max_frames=None):
+def run_loop(m, pg, scale=1, max_frames=None, event_source=None):
+    """The display/keyboard loop, separated from main() so tests can
+    drive it with a stub pygame (the stub only needs the attributes
+    touched here: display.set_mode/flip, event.get, image.frombuffer,
+    transform.scale, time.Clock, key.set_repeat/key.name, QUIT/
+    KEYDOWN/KEYUP/K_F12 constants).
+
+    Printable KEYDOWNs are pressed as chords and HELD until the
+    matching KEYUP; other keys map through HOST_KEYS. QUIT and F12
+    stop the loop (F12 because the QL ESC key is a real key the ROM
+    needs, so ESC must not quit). Returns the number of frames run.
+    """
+    kb = m.keyboard
+    pg.key.set_repeat()                    # disable host auto-repeat
+    clock = pg.time.Clock()
+    chords = {}                            # ev.key -> chord token
+    screen = None
+    size = None
+    frames = 0
+    running = True
+    while running:
+        for ev in (event_source() if event_source is not None
+                   else pg.event.get()):
+            if ev.type == pg.QUIT or (ev.type == pg.KEYDOWN and
+                                      ev.key == pg.K_F12):
+                running = False
+            elif ev.type == pg.KEYDOWN:
+                if ev.unicode and ev.unicode.isprintable():
+                    chord = kb.char_chord(ev.unicode)
+                    if chord is not None:
+                        chords[ev.key] = kb.press_chord(*chord)
+                else:
+                    kb.key_down(_norm_key_name(pg.key.name(ev.key)))
+            elif ev.type == pg.KEYUP:
+                chord = chords.pop(ev.key, None)
+                if chord is not None:
+                    kb.release_chord(chord)
+                else:
+                    kb.key_up(_norm_key_name(pg.key.name(ev.key)))
+        if not running:
+            break
+        w, h, fb = m.run_frame()
+        new_size = (w * scale, h * scale)
+        if new_size != size:               # MODE 4/8 mode change
+            size = new_size
+            screen = pg.display.set_mode(size)
+        surf = pg.image.frombuffer(fb, (w, h), 'RGB')
+        if scale != 1:
+            surf = pg.transform.scale(surf, size)
+        screen.blit(surf, (0, 0))
+        pg.display.flip()
+        clock.tick(50)
+        frames += 1
+        if max_frames is not None and frames >= max_frames:
+            running = False
+    return frames
+
+
+def main(argv=None, *, event_source=None, max_frames=None):
     """Run the interactive front-end.
 
-    Test seams (keyword-only, not CLI): event_get overrides
-    pygame.event.get (returns the next event batch per frame);
-    max_frames stops the loop after that many frames (None = run
-    until QUIT/ESC). They exist so the display/keyboard loop can be
-    smoke-tested without a real display (SDL dummy driver or a
-    stub pygame)."""
+    Test seams (keyword-only, not CLI): event_source overrides
+    pygame.event.get; max_frames stops the loop after that many
+    frames. They exist so main() itself can be smoke-tested without a
+    real display (SDL dummy driver or a stub pygame)."""
     try:
         import pygame
     except ImportError:
@@ -49,44 +107,12 @@ def main(argv=None, *, event_get=None, max_frames=None):
     m.boot()
 
     pygame.init()
-    w, h, _ = m.zx8301.render()
-    screen = pygame.display.set_mode((w * args.scale, h * args.scale))
     pygame.display.set_caption('Sinclair QL')
-    clock = pygame.time.Clock()
-
-    frames = 0
-    running = True
-    while running:
-        for ev in (pygame.event.get() if event_get is None
-                   else event_get()):
-            if ev.type == pygame.QUIT:
-                running = False
-            elif ev.type == pygame.KEYDOWN:
-                if ev.key == pygame.K_ESCAPE:
-                    running = False
-                elif ev.unicode and ev.unicode.isprintable():
-                    # Modifier-aware: the host char decides SHIFT
-                    # (type_char holds it only around the key press,
-                    # so a physically held SHIFT stays held). [S]
-                    m.keyboard.type_char(ev.unicode)
-                else:
-                    m.keyboard.key_down(
-                        _norm_key_name(pygame.key.name(ev.key)))
-            elif ev.type == pygame.KEYUP:
-                m.keyboard.key_up(
-                    _norm_key_name(pygame.key.name(ev.key)))
-        w, h, fb = m.run_frame()
-        surf = pygame.image.frombuffer(fb, (w, h), 'RGB')
-        if args.scale != 1:
-            surf = pygame.transform.scale(
-                surf, (w * args.scale, h * args.scale))
-        screen.blit(surf, (0, 0))
-        pygame.display.flip()
-        clock.tick(50)
-        frames += 1
-        if max_frames is not None and frames >= max_frames:
-            running = False
-    pygame.quit()
+    try:
+        run_loop(m, pygame, scale=args.scale, max_frames=max_frames,
+                 event_source=event_source)
+    finally:
+        pygame.quit()
     return 0
 
 
