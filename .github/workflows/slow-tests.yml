@@ -1,0 +1,20 @@
+name: slow-tests
+
+on:
+  schedule:
+    - cron: '0 4 * * *' # nightly ROM conformance run
+  workflow_dispatch:
+
+jobs:
+  rom-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: ROM conformance suite (Minerva 1.98a1 bundled, GPL; ~10 min of emulated boots)
+        env:
+          QL_SLOW_TESTS: '1'
+        run: python3 -m unittest discover -s ql/tests -t .
