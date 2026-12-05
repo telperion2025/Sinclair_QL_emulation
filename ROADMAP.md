@@ -130,6 +130,32 @@
       are 0x1000, not the 0x0F0F+file+block law — verified against the
       ROM's own TX byte stream (Minerva wdcs macro quirk); the ROM never
       checks them (free sectors are only read via md_veril's long block)
+- [x] Freeware game boots and plays from a real .mdv (milestone 45):
+      `resources/mdv/SPACEINV.MDV` (PD Space Invaders, md5-pinned,
+      provenance in `resources/mdv/README.md`) autoboots via
+      `mdv1_boot` at reset; slow test `TestMinervaMDVGame` asserts the
+      game screen appears, animates and responds to injected keys
+      (SPACE to fire, score rises), artifact screenshots/05-spaceinv.png
+
+## Milestone 45 — Boot a freeware game from MDV (DONE 2026-12-05)
+- [x] Bundled `resources/mdv/SPACEINV.MDV` (255 x 686, md5
+      `219c900ca3efaec77d51a39f881cd797`): PD Space Invaders from
+      Neal Card's vDrive freeware collection on the Sinclair QL
+      Homepage (archive.org item `SinclairQLHomepage`,
+      `vdrive/SPACEINV.MDV`); files `boot`, `obj_heyYOU`,
+      `instruct_doc`
+- [x] Minerva autoboots `mdv1_boot` at reset when present [C:
+      sb/start.asm mdv1_boot open]: attach + boot starts the game
+      through the real bitstream read path — no emulator changes
+      needed beyond the milestone 39 read path
+- [x] Slow test `TestMinervaMDVGame.test_spaceinv_autoboots_and_plays`:
+      polls until the 256x256 play field is on screen (nonblack pixel
+      count in the field range, not the boot banner/title flash),
+      responds to SPACE (render digest changes; observed in experiments
+      SCORE 00000 -> 240), keeps animating mid-run without hanging;
+      screenshot artifact `screenshots/05-spaceinv.png`
+- [ ] "correct speed" calibration still open (spec S6): the contention
+      factor is a knob, not benchmark-pinned [TBD]
 
 ## Milestone 42 — 68000 core conformance suite (DONE 2026-12-01)
 - [x] Adopted SingleStepTests/680x0 (CC0, 1,000,060 real-68000

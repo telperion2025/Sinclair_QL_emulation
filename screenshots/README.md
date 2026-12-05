@@ -10,6 +10,7 @@ through `QLMachine.type_line()`.
 | `02-superbasic-prompt.png` | SuperBASIC prompt after the 800-frame boot wait |
 | `03-print-hello.png` | `print "hello, world"` typed and executed |
 | `04-mdv-dir.png` | `dir mdv1_` on the bundled `resources/mdv/ABA245.mdv` real cartridge dump |
+| `05-spaceinv.png` | freeware Space Invaders (`resources/mdv/SPACEINV.MDV`) autobooted from mdv1_boot, scripted SPACE keypresses during the play field (milestone 45) |
 
 The first image is 512x256 (monitor-mode boot display); the rest are 256x256
 (QDOS console mode). The MDV capture shows the real medium name and files

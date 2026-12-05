@@ -24,7 +24,7 @@ Produce a from-scratch Sinclair QL emulator in pure Python (stdlib core + SDL wr
 - M-A: 68008 core passes the chosen instruction test suite (§9).
 - M-B: boot JM ROM to the SuperBASIC prompt `>` with correct screen output; `PRINT "HELLO"` works.
 - M-C: `LOAD`/`SAVE` a program from/to an MDV image; `DIR` lists it.
-- M-D: run a known QL game or utility from mdv (freeware/PD from the Dilwyn Jones QL archive) at correct speed for a minute.
+- M-D: run a known QL game or utility from mdv (freeware/PD from the Dilwyn Jones QL archive) at correct speed for a minute. **DONE (milestone 45)**: PD Space Invaders (`resources/mdv/SPACEINV.MDV`) autoboots via `mdv1_boot` and plays (slow test `TestMinervaMDVGame`, artifact `screenshots/05-spaceinv.png`); 'correct speed' calibration still TBD under S6.
 - M-E: Minerva ROM boots alongside JM.
 
 ---

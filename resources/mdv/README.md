@@ -16,3 +16,16 @@ unless informed otherwise).
 - FS-tool caveat applies [S: docs/ql/mdv-format.md]: 40/255 sectors
   carry non-ROM checksums; `QLMachine.attach_mdv()` repairs them on
   load by default. Milestone 39 conformance dump.
+
+## SPACEINV.MDV
+
+- 174,930 bytes (255 x 686), md5 `219c900ca3efaec77d51a39f881cd797`.
+- Medium name `SPACEINV`, freeware Space Invaders for the QL (Neal
+  Card's vDrive collection of public-domain games); files: `boot`,
+  `obj_heyYOU`, `instruct_doc`. The ROM autoboots `mdv1_boot`, so
+  attaching the image and booting starts the game (milestone 45/M-D).
+- Source: `vdrive/SPACEINV.MDV` on the Sinclair QL Homepage, archive.org
+  item `SinclairQLHomepage`
+  (`https://archive.org/download/SinclairQLHomepage/vdrive/SPACEINV.MDV`,
+  listed at dilwyn.me.uk/vdrive/). A few sectors carry stale
+  format-time block-header checksums; `attach_mdv()` repairs on load.
