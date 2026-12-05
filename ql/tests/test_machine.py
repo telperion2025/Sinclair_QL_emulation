@@ -1269,6 +1269,111 @@ class TestMinervaMDVWrite(unittest.TestCase):
     os.path.exists(os.path.join(os.path.dirname(__file__),
                                 '..', '..', 'roms', 'Minerva_1.98a1.bin')),
     'Minerva ROM image not present')
+class TestMinervaMDVFormat(unittest.TestCase):
+    """Milestone 44: QDOS FORMAT on a blank cartridge through the real
+    bitstream write path. md/formt.asm writes 256 sector headers + long
+    blocks around the loop (md_wblok), verifies each twice (md_veril),
+    then writes the map and an empty directory. The tape model needs a
+    splice (md_formt fails a format whose map has no bad sector) and
+    write-on phase anchors: FORMAT writes header-then-block per sector
+    with no reads in between, so write-ons alternate sector-boundary /
+    block-start; a sector-header read (flag 0xFF at pair 6) resets the
+    anchor for SAVE-style single block writes."""
+
+    NSEC = 254                       # tape loop of 254 grid sectors
+    SPLICE_GRIDS = (150, 152)        # two grid sectors are the splice
+
+    def _booted_blank_machine(self):
+        from ql.sys.mdv import build_blank_image, PAIRS_PER_SECTOR
+        m = QLMachine()
+        m.zx8302.set_rtc_from_host = lambda: None
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'roms',
+                               'Minerva_1.98a1.bin'), 'rb') as f:
+            m.load_rom(f.read())
+        m.attach_mdv(build_blank_image(self.NSEC), repair=False,
+                     splice=(self.SPLICE_GRIDS[0] * PAIRS_PER_SECTOR,
+                             self.SPLICE_GRIDS[1] * PAIRS_PER_SECTOR))
+        m.boot()
+        for _ in range(800):
+            m.run_frame()
+        return m
+
+    @staticmethod
+    def _r32(m, a):
+        return ((m.bus.read8(a) << 24) | (m.bus.read8(a + 1) << 16) |
+                (m.bus.read8(a + 2) << 8) | m.bus.read8(a + 3))
+
+    def test_format_blank_cartridge(self):
+        from ql.sys.mdv import (PAIRS_PER_SECTOR, ST_BAD, ST_FREE, ST_MAP)
+        m = self._booted_blank_machine()
+        cart = m.zx8302.mdv.cart
+
+        sx_base = self._r32(m, 0x2807C)
+        font = self._r32(m, sx_base + 0x28)
+        orig_read8 = m.bus.read8
+        chars = []
+
+        def spy(addr):
+            if font <= addr < font + 9 * 256:
+                d = addr - font - 2
+                if d >= 0 and d % 9 == 0:
+                    chars.append(chr(d // 9 + 31))
+            return orig_read8(addr)
+
+        m.bus.read8 = spy
+        try:
+            m.type_line('format mdv1_testfmt')
+            m.run(3000)
+            m.type_line('dir mdv1_')
+            m.run(400)
+        finally:
+            m.bus.read8 = orig_read8
+        out = []
+        for c in chars:
+            if not out or out[-1] != c:
+                out.append(c)
+        text = ''.join(out)
+        self.assertNotIn('format failed', text,
+                         'ROM reported format failure (console %r)' % text)
+        self.assertIn('sectors', text,
+                      'ROM did not report the sector count (console %r)'
+                      % text)
+        self.assertIn('testfmt', text,
+                      'DIR did not show the formatted medium (console %r)'
+                      % text)
+
+        # the image is a valid scattered QDOS medium
+        self.assertTrue(m.zx8302.mdv.dirty)
+        good = [p for p in range(cart.n_sectors)
+                if cart.raw_sector(p)[10] == 0xFF
+                and cart.raw_sector(p)[11] == 0xFF and cart.hdr_ck_ok(p)]
+        self.assertGreaterEqual(len(good), 200,
+                                'only %d valid sector headers' % len(good))
+        # splice grids stay blank
+        for g in range(*self.SPLICE_GRIDS):
+            self.assertNotEqual(cart.raw_sector(g)[10:12], b'\xff\xff',
+                                'splice grid %d was written' % g)
+        # map sector exists, names the medium, and has a sane map
+        mp = cart.sector_at(0)
+        self.assertIsNotNone(mp, 'no sector numbered 0 (map)')
+        self.assertEqual(cart.medium_name(mp), 'testfmt')
+        sec = cart.raw_sector(mp)
+        self.assertTrue(cart.blk_ck_ok(mp) and cart.data_ck_ok(mp))
+        words = [(sec[52 + 2 * i], sec[53 + 2 * i]) for i in range(256)]
+        self.assertEqual(words[0][0], ST_MAP)
+        n_free = sum(1 for w in words if w[0] == ST_FREE)
+        n_bad = sum(1 for w in words if w[0] == ST_BAD)
+        self.assertGreaterEqual(n_free, 200)
+        self.assertGreaterEqual(n_bad, 1, 'no bad sector (splice unseen)')
+
+
+@unittest.skipUnless(os.environ.get('QL_SLOW_TESTS'),
+                     'slow ROM boot test; set QL_SLOW_TESTS=1')
+@unittest.skipUnless(
+    os.path.exists(os.path.join(os.path.dirname(__file__),
+                                '..', '..', 'roms', 'Minerva_1.98a1.bin')),
+    'Minerva ROM image not present')
 class TestMinervaMDVRead(unittest.TestCase):
     """Milestone 37: QDOS reads a file from MDV1 through the real
     bitstream path. The byte-pair tape model [C: MAME microdrv/zx8302,

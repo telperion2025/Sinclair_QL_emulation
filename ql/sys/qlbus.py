@@ -57,7 +57,7 @@ class QLMachine:
         self._trace = None
 
     # ------------------------------------------------------------- MDV
-    def attach_mdv(self, data, repair=True):
+    def attach_mdv(self, data, repair=True, splice=None):
         """Insert a .mdv cartridge image (raw bytes, 255 x 686) into
         drive 1 [C: container format pinned in ql/sys/mdv.py]. Replaces
         the empty drive attached at construction. The ROM sees the
@@ -69,7 +69,9 @@ class QLMachine:
         (which keep stale format-time checksums) still read through the
         ROM's verified bitstream path [S: docs/ql/mdv-format.md FS-tool
         caveat, verified on ABA245.mdv]. Pass repair=False for a raw
-        sector-exact image."""
+        sector-exact image. splice=(first_pair, end_pair) marks the
+        tape loop's physical splice: those pairs stay erased forever
+        [C: md/formt.asm fails a format with no bad sector]."""
         from ql.sys.mdv import MicrodriveCartridge, Microdrive, repair_image
         if not isinstance(data, MicrodriveCartridge):
             if repair:
@@ -77,7 +79,8 @@ class QLMachine:
             cart = MicrodriveCartridge(data)
         else:
             cart = data
-        self.zx8302.mdv = Microdrive(cart, bit_accurate=self.zx8302.bit_accurate)
+        self.zx8302.mdv = Microdrive(cart, bit_accurate=self.zx8302.bit_accurate,
+                                     splice=splice)
         self.zx8302.mdv.cycles_fn = lambda: self.cpu.cycles
 
     def detach_mdv(self):

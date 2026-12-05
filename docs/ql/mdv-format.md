@@ -212,6 +212,20 @@ prints after the wait, nothing typed).
   top-down sector allocator picked a nonexistent sector and the pended
   data write could never be serviced (see the special-file-numbers
   note above).
+- ROM-level FORMAT works on a blank cartridge (milestone 44): the tape
+  model carries a splice (`attach_mdv(..., splice=(first_pair,
+  end_pair))` — those pairs stay erased forever, like the physical splice
+  of a real loop; `md/formt.asm` fails a format whose map has no bad
+  sector), `build_blank_image(n)` makes the factory-blank image, and
+  write-on phase anchors toggle between sector boundary (md_wblok
+  header) and block start pair 49 (md_wblok long block / md_write
+  block), reset to block by every sector-header read. `format
+  mdv1_name` then writes 256 headers + long blocks, verifies twice,
+  writes map + empty directory and reports e.g. '249/253 sectors' (slow
+  test TestMinervaMDVFormat). Note the format-time embedded
+  block-header checksum on st_free blocks is 0x1000, not the
+  0x0F0F+file+block law — that is what Minerva's own TX stream writes
+  (wdcs macro quirk) and the ROM never checks it.
 - `ql/tools/mdvtool.py` creates, inspects and repairs images and now
   extracts/injects sectors (logical or physical addressing, data-only
   or raw 686-byte payloads; inject rewrites the data checksum).

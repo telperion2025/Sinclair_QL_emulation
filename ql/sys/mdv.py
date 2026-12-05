@@ -387,6 +387,15 @@ def build_qdos_image(name='testmdv', files=(('prog', b''),),
     return bytes(img)
 
 
+def build_blank_image(n_sectors=255):
+    """A factory-blank cartridge image: n_sectors x 686 bytes with no
+    header sync anywhere, which the tape model presents as one fully
+    erased loop [C: _tape_from_image] - the state a real unformatted
+    cartridge is in. Attach with repair=False so repair_image does not
+    format the tail."""
+    return b'\x00' * (n_sectors * SECTOR_BYTES)
+
+
 def _tape_from_image(cart):
     """Build the byte-pair tape timeline (left/right track bytes plus
     erased flags) from a cartridge image [C: MAME microdrv.cpp
@@ -433,11 +442,16 @@ class Microdrive:
     """
 
     def __init__(self, cart=None, name='mdv1_', pair_cycles=PAIR_CYCLES,
-                 bit_accurate=False):
+                 bit_accurate=False, splice=None):
         self.cart = cart
         self.name = name
         self.pair_cycles = pair_cycles
         self.bit_accurate = bit_accurate
+        # Physical splice of the tape loop: pair range [a, b) that no
+        # write can ever cover (stays erased forever) [C: real cartridges
+        # have one; md/formt.asm fails a format whose map has no bad
+        # sector, i.e. without a seen splice]. Applied in _build_tape.
+        self.splice = tuple(splice) if splice is not None else None
         self.motor = 0                  # 1 when this drive is selected
         self.chain = 0x00               # drive-select shift chain [C]
         self._last_sclk = 0
@@ -462,7 +476,24 @@ class Microdrive:
         self._synced = False
         self._latch = [0x00, 0x00]      # last delivered pair
         self.rxrd = False               # RX buffer full (status b2)
+        self._write_anchor = PAIRS_HEADER + PAIRS_REC_GAP   # next write-on target
         self._build_tape()
+
+    def set_splice(self, a, b):
+        """Mark tape pairs [a, b) as the permanent splice (always erased;
+        writes landing there are discarded, like the real gap)."""
+        total = (self.cart.n_sectors if self.cart is not None else SECTORS) \
+            * PAIRS_PER_SECTOR
+        a %= total
+        b = min(b, total)
+        self.splice = (a, b) if b > a else (a, total) if a else None
+        if self.splice is not None:
+            s, e = self.splice
+            for i in range(s, e):
+                self.tape_erased[i] = 1
+
+    def _in_splice(self, i):
+        return self.splice is not None and self.splice[0] <= i < self.splice[1]
 
     def _build_tape(self):
         if self.cart is None:
@@ -474,6 +505,10 @@ class Microdrive:
         else:
             (self.tape_left, self.tape_right,
              self.tape_erased) = _tape_from_image(self.cart)
+        if self.splice is not None:
+            s, e = self.splice
+            for i in range(s, min(e, len(self.tape_erased))):
+                self.tape_erased[i] = 1
 
     def insert(self, cart):
         """Swap the cartridge and rebuild the tape timeline."""
@@ -486,6 +521,7 @@ class Microdrive:
         self.rxrd = False
         self.tx_pairs = []
         self.dirty = False
+        self._write_anchor = PAIRS_HEADER + PAIRS_REC_GAP
 
     # ------------------------------------------------------------- time
     def sync(self):
@@ -589,6 +625,18 @@ class Microdrive:
             # "technically erase + write"]. The CPU's two-byte TX buffer
             # feeds one pair per 80us.
             left, right = self.tx_pairs.pop(0) if self.tx_pairs else (0, 0)
+            if self._in_splice(i):
+                # Splice of the tape loop: nothing can be written here
+                # [C: real cartridges], the pair is consumed and the
+                # media stays erased.
+                self.tape_erased[i] = 1
+                if self._drain and not self.tx_pairs:
+                    self.write = 0
+                    self._drain = False
+                if self.on_write is not None:
+                    self.on_write()
+                self.pair_pos = (self.pair_pos + 1) % len(self.tape_erased)
+                return
             in_sec = i % PAIRS_PER_SECTOR
             if PAIRS_HEADER <= in_sec < PAIRS_HEADER + PAIRS_REC_GAP:
                 # Stray pair written while the head was still in the
@@ -644,6 +692,11 @@ class Microdrive:
                     self._latch[0] = l
                     self._latch[1] = r
                     self.rxrd = True
+                    if i % PAIRS_PER_SECTOR == 6 and l == 0xFF:
+                        # sector-header flag byte (image byte 12) read
+                        # back: the next write is a block write
+                        # (md_write after md_sectr), reset the toggle
+                        self._write_anchor = PAIRS_HEADER + PAIRS_REC_GAP
         self.pair_pos = (self.pair_pos + 1) % len(self.tape_erased)
 
     # ------------------------------------------------------------- regs
@@ -671,22 +724,60 @@ class Microdrive:
             self.rxrd = False
             self._bit_index = 0              # restart on the next byte [C]
         was_write = self.write
+        if (val & 0x04) and not was_write:
+            # Advance the tape in READ mode BEFORE enabling the write
+            # head: syncing with write already set would commit one pair
+            # at the pre-snap position [S: found via format trace].
+            self.sync()
         self.erase = 1 if (val & 0x08) else 0
         self.write = 1 if (val & 0x04) else 0
         if self.write and not was_write:
-            # Phase anchor: the ROM writes blind after a fixed delay
-            # (md/write.asm erase + delay), which on real hardware lands
-            # the head exactly on the block preamble (pair 49 of the
-            # sector). Our core's approximate internal timing makes that
-            # delay cover fewer tape pairs, so snap forward out of the
-            # inter-record gap to the block boundary the ROM assumes.
-            # FORMAT (md_wblok) writes from the sector start and is left
-            # alone [S: empirical, pending the S6 bit-level timing pass].
-            self.sync()
-            in_sec = self.pair_pos % PAIRS_PER_SECTOR
-            if PAIRS_HEADER <= in_sec < PAIRS_HEADER + PAIRS_REC_GAP:
-                self.pair_pos += (PAIRS_HEADER + PAIRS_REC_GAP) - in_sec
+            # Phase anchor: the ROM writes blind after tuned delays
+            # (md/write.asm md_write erase+delay, md/formt.asm write_lp),
+            # so the head phase at write-on depends on our approximate
+            # core timing. Snap to the record boundary the ROM assumes,
+            # tracked as a toggle: FORMAT writes a sector header (from
+            # the sector start) then the long block (pair 49) with no
+            # reads in between, so write-ons alternate boundary/49;
+            # SAVE's md_write does one block write per sector, always
+            # preceded by a sector-header read (flag byte 0xFF delivered
+            # at pair 6), which resets the toggle to the block anchor.
+            # A long erased run behind the head (format starts on a fully
+            # erased tape) forces header mode for the first write.
+            total = len(self.tape_erased)
+            i = self.pair_pos
+            sec, in_sec = divmod(i, PAIRS_PER_SECTOR)
+            n = total // PAIRS_PER_SECTOR
+            run = 0
+            j = i
+            while run < PAIRS_PER_SECTOR + 64 and self.tape_erased[j % total]:
+                run += 1
+                j -= 1
+            anchor = self._write_anchor
+            if run >= 100:
+                anchor = 0
+            blk = PAIRS_HEADER + PAIRS_REC_GAP
+            if anchor == 0:
+                # sector-header write (FORMAT md_wblok): snap to the
+                # NEAREST sector boundary (the write-on can land a few
+                # pairs past it through sync jitter)
+                target = ((i + PAIRS_PER_SECTOR // 2) // PAIRS_PER_SECTOR
+                          * PAIRS_PER_SECTOR) % total
+                self.pair_pos = target
                 self._phase = 0
+                self._write_anchor = blk
+            else:
+                # block write (FORMAT's second md_wblok / SAVE md_write)
+                self._write_anchor = 0
+                if in_sec >= PAIRS_HEADER:
+                    # snap to the nearest block start (pair 49); in the
+                    # header slot (in-sec < 14) leave the head alone so
+                    # raw writes at a sector start stay there
+                    target = ((i - blk + PAIRS_PER_SECTOR // 2)
+                              // PAIRS_PER_SECTOR * PAIRS_PER_SECTOR
+                              + blk) % total
+                    self.pair_pos = target
+                    self._phase = 0
         if was_write and not self.write:
             # MDRDW dropped: the head keeps writing until the TX buffer has
             # drained (the ROM's exit delay exists for exactly this) [C:
