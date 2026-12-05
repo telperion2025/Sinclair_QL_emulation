@@ -104,6 +104,33 @@
       TestBuildQdosImage). The real-tape-rate (S6) variant was tested
       and ruled out — it changed nothing.
 
+## Milestone 44 — ROM-level FORMAT (DONE 2026-12-05)
+- [x] Tape-loop splice model: `Microdrive(splice=(a,b))` /
+      `QLMachine.attach_mdv(..., splice=...)` keeps the pair range
+      erased forever; md/formt.asm fails a format whose map has no bad
+      sector, so a blank tape needs one [C: real cartridges have a
+      splice]
+- [x] `build_blank_image(n_sectors)` factory-blank cartridge (attach
+      with repair=False)
+- [x] Write-on phase anchors generalised for FORMAT: write-ons toggle
+      between sector-boundary (md_wblok header) and block-start pair 49
+      (md_wblok long block / md_write), because FORMAT writes header+block
+      per sector with no reads in between; a sector-header read back
+      (flag 0xFF delivered at pair 6) resets the anchor to block for
+      SAVE-style writes. First write after a long erase (whole tape
+      erased) is anchored to a sector boundary
+- [x] `format mdv1_testfmt` on a blank 254-sector cartridge succeeds
+      through md/formt.asm: 256 headers + long blocks written, verified
+      twice (md_veril), map + empty directory written; ROM reports
+      '249/253 sectors' (slow test TestMinervaMDVFormat, 415 s, also
+      checks the image: >=200 valid headers, splice grids blank, map
+      sector with st_map entry + >=200 st_free + >=1 st_bad, DIR lists
+      the medium). SAVE regression test still green alongside it.
+- Note: format-time embedded block-header checksums on st_free blocks
+      are 0x1000, not the 0x0F0F+file+block law — verified against the
+      ROM's own TX byte stream (Minerva wdcs macro quirk); the ROM never
+      checks them (free sectors are only read via md_veril's long block)
+
 ## Milestone 42 — 68000 core conformance suite (DONE 2026-12-01)
 - [x] Adopted SingleStepTests/680x0 (CC0, 1,000,060 real-68000
       single-instruction JSON tests); runner `ql/tools/m68k_suite.py`
