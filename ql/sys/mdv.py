@@ -102,7 +102,10 @@ PAIR_CYCLES_REAL = 600        # [C] 80us per pair at 7.5MHz (40us/byte)
 # the ROM's poll loops then see the same number of pair-times as on
 # hardware (256-iteration first-byte budget ~= 1ms covers ~12 pairs,
 # as designed [C: read.asm "wait for up to 1 ms"]).
-CORE_TIMING_FACTOR = 4       # [S] pending design-spec S6
+# The core counts 4-clock bus slots (one per byte access), pinned in
+# ql/sys/contention.py as SLOT_CYCLES (spec S6, 2026-12-05), so the tape
+# clock in core units is the real 600 clocks per pair divided by 4.
+CORE_TIMING_FACTOR = 4       # = SLOT_CYCLES [C: 68008 bus cycle = 4 clocks]
 PAIR_CYCLES = PAIR_CYCLES_REAL // CORE_TIMING_FACTOR   # 150
 PAIRS_HEADER = 14             # image bytes 0-27
 PAIRS_REC_GAP = 35            # erased gap between header and block (2.8ms)

@@ -16,17 +16,27 @@ from ql.chips.zx8302 import (ZX8302, INT_FRAME, INT_EXTERNAL, INT_GAP,
 from ql.chips.zx8301 import ZX8301
 from ql.ipc.ipc8049 import IPC8049
 from ql.sys.keyboard import Keyboard
-from ql.sys.contention import BusContention
+from ql.sys.contention import (BusContention, SLOT_CYCLES, SLOTS_PER_FRAME,
+                              STOLEN_FRACTION_PAL)
 from ql.audio.mixer import SAMPLES_PER_FRAME
 
 CPU_HZ = 7_500_000
 FRAME_HZ = 50
-CYCLES_PER_FRAME = CPU_HZ // FRAME_HZ          # 150000 [S] contention: TBD
+CYCLES_PER_FRAME = CPU_HZ // FRAME_HZ          # 150000 clocks per 50Hz frame [C]
+# The core counts 4-clock bus slots (one per byte access), so the real CPU
+# bus budget is SLOTS_PER_FRAME = 37500 slots/frame [C]. The legacy
+# default below keeps the conformance-suite budget at 150000 core units
+# per frame (4x the real bus-slot count) so existing ROM-conformance tests
+# are unchanged; ``realtime=True`` pins the hardware budget instead
+# (spec S6 calibration, see ql/sys/contention.py for provenance).
 
 
 class QLMachine:
-    def __init__(self, contention=1.0, ram_contention=0.0,
-                 bit_accurate=False):
+    def __init__(self, contention=1.0, ram_contention=None,
+                 bit_accurate=False, realtime=False):
+        self.realtime = realtime
+        if ram_contention is None:
+            ram_contention = STOLEN_FRACTION_PAL if realtime else 0.0
         self.zx8302 = ZX8302()
         self.zx8302.bit_accurate = bit_accurate
         self.zx8302.cycles_fn = lambda: self.cpu.cycles
@@ -36,7 +46,9 @@ class QLMachine:
         self.bus.cpu = self.cpu
         self.zx8301 = ZX8301(self.bus.ram)
         # ``contention`` scales the frame budget (legacy speed knob);
-        # ``ram_contention`` is the new DRAM wait-state model [S].
+        # ``ram_contention`` is the DRAM wait-state model [S]; with
+        # ``realtime=True`` it defaults to the hardware-pinned
+        # STOLEN_FRACTION_PAL (ZX8301 display fetch, PAL).
         self.contention = contention
         self.bus_contention = BusContention(ram_contention, self.zx8301)
         self.bus.on_ram_access = self.bus_contention.ram_access
@@ -123,7 +135,13 @@ class QLMachine:
         the hook point for the tracer and lets _update_ipl latch newly
         asserted device IRQs without a per-instruction callback cost.
         """
-        budget = int(CYCLES_PER_FRAME * self.contention)
+        budget_t = int(CYCLES_PER_FRAME * self.contention)   # clocks [C]
+        # CPU budget in core units (bus slots): realtime uses the real
+        # 37500 slots/frame; the legacy conformance mode uses budget_t
+        # directly (documented 4x bus-slot inflation, keeps the existing
+        # ROM-conformance calibration unchanged).
+        budget = int(SLOTS_PER_FRAME * self.contention) if self.realtime \
+            else budget_t
         self._update_ipl()
         target = self.cpu.cycles + budget
         while self.cpu.cycles < target:
@@ -134,7 +152,9 @@ class QLMachine:
                 self.zx8302.mdv.sync()     # tape time + gap interrupts
             self._update_ipl()
         self.frame_irq()
-        self.zx8302.advance(budget, CPU_HZ)
+        # Peripherals (RTC, serial, IPC link) run on the 7.5 MHz clock, so
+        # they always get the budget in clocks [C].
+        self.zx8302.advance(budget_t, CPU_HZ)
         self.ipc.advance()                # 50 Hz keyboard autorepeat tick
         # The IPC speaker is driven by its own timer, not by the 68008
         # clock; one frame of samples is rendered here for the frontend.
