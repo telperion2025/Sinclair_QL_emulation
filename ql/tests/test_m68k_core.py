@@ -988,6 +988,167 @@ class TestCPUCorrectness(unittest.TestCase):
                 self.assertEqual(cpu.v, 1)
                 self.assertEqual(cpu.c, 0)
 
+class TestSuiteRegressions(unittest.TestCase):
+    """Regressions found by the SingleStepTests/680x0 suite (CC0, real 68000
+    captures) via ql.tools.m68k_suite. Each case cites the suite evidence."""
+
+    def test_abcd_register_form_decodes_and_adjusts(self):
+        # 0xCD06 = ABCD D6,D6 (EA field 0 = Dn). The old classifier required
+        # mode 4 and took this as illegal AND.
+        cpu, _ = make_cpu([0xCD06])
+        cpu.d[6] = 0x000000BD
+        cpu.x = 0
+        cpu.step()
+        # 0xBD+0xBD: unadj=0x17A, lo=26>9 -> +6, top=0x160, >0x99 -> +0x60
+        # result 0x1E0 -> res 0xE0, C=X=1, V=1 (bit7 of result set, unadj bit7 clear)
+        self.assertEqual(cpu.d[6] & 0xFF, 0xE0)
+        self.assertEqual((cpu.x, cpu.c, cpu.v), (1, 1, 1))
+
+    def test_abcd_memory_form_source_first(self):
+        # ABCD -(A5),-(A5) (0xCB0D): source EA decremented+read FIRST, then
+        # destination; same An decremented twice. Suite case cb0d.
+        cpu, bus = make_cpu([0xCB0D], org=0x1000)
+        cpu.a[5] = 0x2000
+        bus.mem[0x1FFF] = 0xD9   # read first (source) at a5-1
+        bus.mem[0x1FFE] = 0x20   # then destination at a5-2
+        cpu.x = 1
+        cpu.step()
+        self.assertEqual(cpu.a[5], 0x1FFE)
+        # 0x20 + 0xD9 + 1 = 0xFA -> lo 10>9 +6, >0x99 +0x60 -> 0x160 -> res 0x60
+        self.assertEqual(bus.mem[0x1FFE], 0x60)
+        self.assertEqual((cpu.x, cpu.c), (1, 1))
+
+    def test_sbcd_uses_hardware_formula(self):
+        # SBCD D2,D6 = 0x8506: dest D2=0xE9, src D6=0x25 -> 0xC4, C=0, V=0, N=1
+        cpu, _ = make_cpu([0x8506])
+        cpu.d[2], cpu.d[6] = 0xE9, 0x25
+        cpu.x = 0
+        cpu.step()
+        self.assertEqual(cpu.d[2] & 0xFF, 0xC4)
+        self.assertEqual((cpu.c, cpu.v, cpu.n), (0, 0, 1))
+
+    def test_nbcd(self):
+        cpu, _ = make_cpu([0x4800])   # NBCD D0
+        cpu.d[0] = 0x25
+        cpu.x = 0
+        cpu.step()
+        # 0 - 0x25: unadj = -0x25; result = 0x75, C=X=1, N=0
+        self.assertEqual(cpu.d[0] & 0xFF, 0x75)
+        self.assertEqual((cpu.x, cpu.c), (1, 1))
+
+    def test_addx_memory_source_first(self):
+        # ADDX.b -(A5),-(A5) (0xDB0D): like ABCD, source -(A5) evaluated first.
+        cpu, bus = make_cpu([0xDB0D], org=0x1000)
+        cpu.a[5] = 0x2000
+        bus.mem[0x1FFF] = 0x10
+        bus.mem[0x1FFE] = 0x20
+        cpu.x = 0
+        cpu.step()
+        self.assertEqual(cpu.a[5], 0x1FFE)
+        self.assertEqual(bus.mem[0x1FFE], 0x30)
+
+    def test_add_sets_x(self):
+        # X extends C on ADD [C: PRM]: 0xFF + 1 -> C=X=1
+        cpu, _ = make_cpu([0xD200])   # ADD.b D0,D2? use 0xD400 = ADD.b D0,D2
+        cpu, _ = make_cpu([0xD400])
+        cpu.d[0] = 0xFF
+        cpu.d[2] = 0x01
+        cpu.step()
+        self.assertEqual(cpu.d[2] & 0xFF, 0x00)
+        self.assertEqual((cpu.c, cpu.x), (1, 1))
+
+    def test_cmp_leaves_x_untouched(self):
+        cpu, _ = make_cpu([0xB400])   # CMP.b D0,D2 (computes D2-D0)
+        cpu.d[0] = 0x05
+        cpu.d[2] = 0x0A
+        cpu.x = 1
+        cpu.step()
+        self.assertEqual(cpu.c, 0)          # 10-5: no borrow
+        self.assertEqual(cpu.x, 1)          # X unchanged
+        cpu, _ = make_cpu([0xB400])
+        cpu.d[0] = 0x0A
+        cpu.d[2] = 0x05
+        cpu.x = 1
+        cpu.step()
+        self.assertEqual(cpu.c, 1)          # 5-10 borrows
+        self.assertEqual(cpu.x, 1)          # still untouched
+
+    def test_cmpm_same_register_sequential(self):
+        # CMPM (A0)+,(A0)+ (0xB108): same An incremented twice; reads at
+        # a0 and a0+1 [C: 680x0 suite b108].
+        cpu, bus = make_cpu([0xB108], org=0x1000)
+        cpu.a[0] = 0x2000
+        bus.mem[0x2000] = 0x10
+        bus.mem[0x2001] = 0x20
+        cpu.step()
+        self.assertEqual(cpu.a[0], 0x2002)
+
+    def test_asr_count_beyond_width_clears_carry(self):
+        # ASR.b by 12 of 0xF3: result 0xFF (sign fill), C=0 (bit 11 of the
+        # unsigned byte is 0) [C: 680x0 suite ea23].
+        cpu, _ = make_cpu([0xEA23])   # ASR.b D5,D3 (count in D5)
+        cpu.d[3] = 0xF3
+        cpu.d[5] = 12
+        cpu.step()
+        self.assertEqual(cpu.d[3] & 0xFF, 0xFF)
+        self.assertEqual((cpu.c, cpu.x, cpu.v), (0, 0, 0))
+        self.assertEqual(cpu.n, 1)
+
+    def test_roxr_ring(self):
+        # ROXR.b D1,D3 with count 12 (=3 mod 9) of 0x01, X=0 -> 0x40, C=X=0
+        # [C: 680x0 suite e233].
+        cpu, _ = make_cpu([0xE233])   # ROXR.b D1,D3
+        cpu.d[3] = 0x01
+        cpu.d[1] = 12
+        cpu.x = 0
+        cpu.step()
+        self.assertEqual(cpu.d[3] & 0xFF, 0x40)
+        self.assertEqual((cpu.c, cpu.x), (0, 0))
+
+    def test_rox_zero_count_c_equals_x(self):
+        # ROXL.b D2,D5 = 0xE535, count in D2 = 0: X unchanged, C := X
+        # [C: 680x0 suite, count-0 ROX tests].
+        cpu, _ = make_cpu([0xE535])
+        cpu.d[5] = 0x80
+        cpu.d[2] = 0
+        cpu.x = 1
+        cpu.step()
+        self.assertEqual(cpu.d[5] & 0xFF, 0x80)
+        self.assertEqual((cpu.x, cpu.c), (1, 1))
+        self.assertEqual(cpu.n, 1)
+
+    def test_link_a7_pushes_decremented_sp(self):
+        # LINK A7,#0: SP decremented BEFORE An is read for the push, so the
+        # stacked value is the decremented SP when An==A7 [C: 680x0 suite 4e57].
+        cpu, bus = make_cpu([0x4E57, 0x0000], org=0x1000)
+        cpu.s = 1
+        cpu.a[7] = 0x800
+        cpu.ssp = 0x800
+        cpu.step()
+        self.assertEqual(cpu.a[7], 0x7FC)
+        self.assertEqual(int.from_bytes(bus.mem[0x7FC:0x800], 'big'), 0x7FC)
+
+    def test_odd_pc_fetch_faults(self):
+        # Branch to an odd address faults immediately (vector 3) [C: suite].
+        cpu, bus = make_cpu([0x4E75], org=0x1000, vectors={3: 0x2000})  # RTS
+        cpu.s = 1
+        cpu.a[7] = 0x800
+        bus.mem[0x802] = 0x10
+        bus.mem[0x803] = 0x01   # popped PC = 0x1001 (odd)
+        cpu.step()
+        self.assertEqual(cpu.pc, 0x2000)
+
+    def test_a7_byte_postincrement_steps_2(self):
+        # (A7)+ with byte size advances SP by 2 [C: 680x0 suite].
+        cpu, bus = make_cpu([0x101F], org=0x1000)  # MOVE.b (A7)+,D0? 0x101F = move.b (a7)+,d0
+        cpu.s = 1
+        cpu.a[7] = 0x800
+        cpu.ssp = 0x800
+        bus.mem[0x800] = 0x42
+        cpu.step()
+        self.assertEqual(cpu.d[0] & 0xFF, 0x42)
+        self.assertEqual(cpu.a[7], 0x802)
+
 
 if __name__ == '__main__':
     unittest.main()

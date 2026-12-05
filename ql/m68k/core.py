@@ -307,14 +307,17 @@ class CPU:
         res = (src & mask) + (dst & mask)
         self._setnz(res, mask)
         self.c = 1 if res > mask else 0
+        self.x = self.c                    # X extends C [C: PRM / 680x0 suite]
         sb = (mask >> 1) + 1
         self.v = 1 if ((src & sb) == (dst & sb)) and ((res & sb) != (src & sb)) else 0
         return res & mask
 
-    def _flags_sub(self, src, dst, mask):    # dst - src
+    def _flags_sub(self, src, dst, mask, keep_x=False):    # dst - src
         res = (dst & mask) - (src & mask)
         self._setnz(res, mask)
         self.c = 1 if (dst & mask) < (src & mask) else 0
+        if not keep_x:
+            self.x = self.c                # X extends C for SUB [C: PRM]; CMP leaves X alone
         sb = (mask >> 1) + 1
         self.v = 1 if ((src & sb) != (dst & sb)) and ((res & sb) != (dst & sb)) else 0
         return res & mask
@@ -341,10 +344,18 @@ class CPU:
             # A7 must stay word-aligned even on byte accesses (SP semantics);
             # every other An steps by the operand size.
             step = 2 if (reg == 7 and size == BYTE) else size
+            # A word/long access at an odd address faults BEFORE An is
+            # incremented - real 68000 leaves An unchanged on the fault
+            # [C: 680x0 suite].
+            if size != BYTE and (addr & 1):
+                raise AddressError(addr, True)
             self.a[reg] = (self.a[reg] + step) & 0xFFFFFFFF
             return ('m', addr)
         if mode == 4:
             step = 2 if (reg == 7 and size == BYTE) else size
+            # Pre-decrement updates An FIRST; a word/long access at the new
+            # odd address then faults in the read/write itself (real 68000
+            # leaves An decremented on the fault) [C: 680x0 suite].
             self.a[reg] = (self.a[reg] - step) & 0xFFFFFFFF
             return ('m', self.a[reg])
         if mode == 5:
@@ -483,6 +494,13 @@ class CPU:
         self.op_pc = pc0
         self._fetch_count = 0
         vectors_before = self._vector_count
+        if pc0 & 1:
+            # Instruction fetch from an odd address is an address error on
+            # the 68000/68008 (word fetch across an odd boundary) [C: 680x0
+            # suite: Bcc/JSR/RTS to odd targets fault].
+            self.exception(V_ADDRESS, pushed_pc=pc0,
+                           error_frame=(0x0010, pc0, 0))
+            return
         op = self.fetch16()
         fn = self._dispatch.get(op)
         if fn is None:
@@ -505,6 +523,12 @@ class CPU:
             # illegal-instruction handler, never escape as Python errors.
             faulted = True
             self.exception(V_ILLEGAL, pushed_pc=pc0)
+        if not faulted and self._vector_count == vectors_before and (self.pc & 1):
+            # A control transfer to an odd address faults immediately (the
+            # 68000 prefetches the next instruction at the target during the
+            # current one) [C: 680x0 suite: Bcc/JSR/RTS to odd targets].
+            self.exception(V_ADDRESS, pushed_pc=pc0,
+                           error_frame=(0x0010, self.pc, op))
         if traced and not faulted and self._vector_count == vectors_before:
             # Trace stacks the address where execution would continue:
             # the end of the instruction, or a taken branch destination.
@@ -637,7 +661,7 @@ class CPU:
         imm = self._imm_word(size)
         ea = self.ea_resolve(size, (op >> 3) & 7, op & 7)
         dst = self.read_ea(size, ea)
-        self._flags_sub(imm, dst, MASK[size])
+        self._flags_sub(imm, dst, MASK[size], keep_x=True)   # CMPI: X unaffected
 
     def _op_bitdn(self, op, kind):
         dn = (op >> 9) & 7
@@ -864,14 +888,27 @@ class CPU:
         self.push32(ea[1] & 0xFFFFFFFF)
 
     def _op_nbcd(self, op):
+        # NBCD = SBCD with destination 0, using the same hardware formula
+        # as _op_bcd's subtract path [C: 680x0 suite, real 68000].
         ea = self.ea_resolve(BYTE, (op >> 3) & 7, op & 7)
         val = self.read_ea(BYTE, ea)
-        lo = ((val >> 4) & 0x0F) * 10 + (val & 0x0F)
-        res = (0 - lo - self.x) % 100
-        res = ((res // 10) << 4) | (res % 10)
+        unadj = -val - self.x
+        lo = -(val & 0x0F) - self.x
+        if lo & 0xF0:
+            lo_c = lo - 6
+            xc = (unadj - 6) & 0x300
+        else:
+            lo_c = lo
+            xc = unadj & 0x300
+        top = -(val & 0xF0)
+        if unadj & 0x100:
+            top -= 0x60
+        result = lo_c + top
+        res = result & 0xFF
         self.z = 0 if res else self.z
-        self.c = 0 if (lo == 0 and self.x == 0) else 1
-        self.x = self.c
+        self.n = 1 if res & 0x80 else 0
+        self.v = 1 if (unadj & ~result & 0x80) else 0
+        self.c = self.x = 1 if xc != 0 else 0
         self._wr_ea(BYTE, ea, res)
 
     def _op_ext(self, op, size):
@@ -1004,6 +1041,8 @@ class CPU:
         reg = (op >> 9) & 7
         val = s16(self.d[reg] & 0xFFFF)
         self.n = 1 if val < 0 else 0
+        self.v = 0
+        self.c = 0                     # CHK: N from the tested value, V/C cleared [C: 680x0 suite]
         if val < 0 or val > bound:
             self.exception(V_CHK)
 
@@ -1032,7 +1071,11 @@ class CPU:
         # it is a multiple of 2 (the stack stays word-aligned).
         r = op & 7
         disp = s16(self.fetch16())
-        self.push32(self.a[r])
+        # SP is decremented BEFORE An is read for the push: when An is A7
+        # (the usual case) the value stacked is the already-decremented SP,
+        # as real hardware does [C: 680x0 suite, LINK A7 tests].
+        self.a[7] = (self.a[7] - 4) & 0xFFFFFFFF
+        self.wr32(self.a[7], self.a[r])
         self.a[r] = self.a[7]
         # SP advances by the SIGNED displacement: negative values allocate
         # the frame, positive values are legal but rare.
@@ -1210,7 +1253,7 @@ class CPU:
         dirbit = (op >> 8) & 1
         if ss == 3:                           # DIVU / DIVS
             return functools.partial(self._op_div, op, bool(dirbit))
-        if dirbit and ss == 0 and m in (0, 4):   # SBCD
+        if dirbit and ss == 0 and m in (0, 1):   # SBCD (EA field: 0=Dn, 1=-(An))
             return functools.partial(self._op_bcd, op, False)
         if dirbit:
             return functools.partial(self._op_dir, op, 'or')
@@ -1249,7 +1292,7 @@ class CPU:
         reg = self.d[dn] & MASK[size]
         mask = MASK[size]
         if kind == 'cmp':
-            self._flags_sub(val, reg, mask)
+            self._flags_sub(val, reg, mask, keep_x=True)  # CMP: X unaffected [C: 680x0 suite]
             return
         if kind == 'add':
             res = self._flags_add(val, reg, mask)
@@ -1313,10 +1356,14 @@ class CPU:
             dx = self.d[rx] & mask
             dy = self.d[ry] & mask
         else:
-            self.a[rx] = (self.a[rx] - size) & 0xFFFFFFFF
-            self.a[ry] = (self.a[ry] - size) & 0xFFFFFFFF
-            dx = self._rd(size, self.a[rx])
-            dy = self._rd(size, self.a[ry])
+            # Source -(An) is evaluated (decremented + read) before the
+            # destination -(An), same as ABCD/SBCD; A7 byte steps by 2.
+            def predec(r):
+                step = 2 if (r == 7 and size == BYTE) else size
+                self.a[r] = (self.a[r] - step) & 0xFFFFFFFF
+                return self._rd(size, self.a[r])
+            dy = predec(ry)
+            dx = predec(rx)
         sb = (mask >> 1) + 1
         if add:
             raw = dx + dy + self.x
@@ -1336,42 +1383,57 @@ class CPU:
             self._wr(size, self.a[rx], res)
 
     def _op_bcd(self, op, add):
+        # ABCD/SBCD allow only EA modes 0 (Dn) and 1 (-(An)); the classifier
+        # already restricted us to those. A7 byte pre-decrement steps by 2
+        # to keep the SP word-aligned [C: 680x0 suite, real 68000].
         rx, ry = (op >> 9) & 7, op & 7
         mode = (op >> 3) & 7
         if mode == 0:
             dx = self.d[rx] & 0xFF
             dy = self.d[ry] & 0xFF
         else:
-            self.a[rx] = (self.a[rx] - 1) & 0xFFFFFFFF
-            self.a[ry] = (self.a[ry] - 1) & 0xFFFFFFFF
-            dx = self.rd8(self.a[rx])
-            dy = self.rd8(self.a[ry])
+            # Source EA -(An) is evaluated (decremented + read) BEFORE the
+            # destination -(An); when both use the same An it is decremented
+            # twice [C: 680x0 suite]. A7 byte pre-decrement steps by 2.
+            def predec(r):
+                step = 2 if r == 7 else 1
+                self.a[r] = (self.a[r] - step) & 0xFFFFFFFF
+                return self.rd8(self.a[r])
+            dy = predec(ry)
+            dx = predec(rx)
+        # The 68000's BCD adjust, confirmed 100% against real-hardware
+        # vectors [C: jscrane/r65emu#208 formula; verified on the 680x0
+        # suite]: result = lo_c + top + 0x60-if-unadjusted>0x99, where
+        # lo_c adds 6 when the unmasked low-nibble sum exceeds 9.
+        # V = (~unadjusted) & result & 0x80 (add) / unadjusted & ~result
+        # & 0x80 (sub); C = X = decimal carry/borrow.
         if add:
+            unadj = dx + dy + self.x
             lo = (dx & 0x0F) + (dy & 0x0F) + self.x
-            hi = (dx >> 4) + (dy >> 4)
-            if lo > 9:
-                lo -= 10
-                hi += 1
-            if hi > 9:
-                hi -= 10
-                self.c = self.x = 1
-            else:
-                self.c = self.x = 0
+            lo_c = lo + 6 if lo > 9 else lo
+            top = (dx & 0xF0) + (dy & 0xF0)
+            result = lo_c + top + (0x60 if unadj > 0x99 else 0)
+            res = result & 0xFF
+            self.v = 1 if ((~unadj) & result & 0x80) else 0
+            self.c = self.x = 1 if unadj > 0x99 else 0
         else:
+            unadj = dx - dy - self.x
             lo = (dx & 0x0F) - (dy & 0x0F) - self.x
-            hi = (dx >> 4) - (dy >> 4)
-            if lo < 0:
-                lo += 10
-                hi -= 1
-            if hi < 0:
-                hi += 10
-                self.c = self.x = 1
+            if lo & 0xF0:
+                lo_c = lo - 6
+                xc = (unadj - 6) & 0x300
             else:
-                self.c = self.x = 0
-        res = ((hi & 0x0F) << 4) | (lo & 0x0F)
+                lo_c = lo
+                xc = unadj & 0x300
+            top = (dx & 0xF0) - (dy & 0xF0)
+            if unadj & 0x100:
+                top -= 0x60
+            result = lo_c + top
+            res = result & 0xFF
+            self.v = 1 if (unadj & ~result & 0x80) else 0
+            self.c = self.x = 1 if xc != 0 else 0
         self.z = 0 if res else self.z
         self.n = 1 if res & 0x80 else 0
-        self.v = 0
         if mode == 0:
             self.d[rx] = (self.d[rx] & 0xFFFFFF00) | res
         else:
@@ -1380,12 +1442,21 @@ class CPU:
     def _op_cmpm(self, op):
         size = S_1OP[(op >> 6) & 3]
         rx, ry = (op >> 9) & 7, op & 7
-        ax, ay = self.a[rx], self.a[ry]
-        self.a[rx] = (ax + size) & 0xFFFFFFFF
-        self.a[ry] = (ay + size) & 0xFFFFFFFF
+        # Evaluate both (An)+ sequentially: when both operands use the same
+        # register, the second read sees the already-incremented pointer
+        # [C: 680x0 suite]. A7 byte post-increment steps by 2 (SP stays
+        # word-aligned).
+        step_x = 2 if (rx == 7 and size == BYTE) else size
+        step_y = 2 if (ry == 7 and size == BYTE) else size
+        ax = self.a[rx]
         vx = self._rd(size, ax)
+        self.a[rx] = (ax + step_x) & 0xFFFFFFFF
+        ay = self.a[ry]
         vy = self._rd(size, ay)
-        self._flags_sub(vx, vy, MASK[size])
+        self.a[ry] = (ay + step_y) & 0xFFFFFFFF
+        # CMPM computes mem[Ax]+ - mem[Ay]+ (not the other way round)
+        # [C: 680x0 suite]; X unaffected.
+        self._flags_sub(vy, vx, MASK[size], keep_x=True)
 
     def _op_div(self, op, signed):
         """DIVU/DIVS.W <ea>,Dn: 32-bit dividend, 16-bit divisor.
@@ -1448,7 +1519,7 @@ class CPU:
         val = self.read_ea(size, ea)
         if size == WORD:
             val = s16(val) & 0xFFFFFFFF
-        self._flags_sub(val, self.a[an] & 0xFFFFFFFF, 0xFFFFFFFF)
+        self._flags_sub(val, self.a[an] & 0xFFFFFFFF, 0xFFFFFFFF, keep_x=True)  # CMPA: X unaffected
 
     # ------------------------------------------------------------ group C
 
@@ -1460,7 +1531,7 @@ class CPU:
             return functools.partial(self._op_mul, op, False)
         if ss == 3 and dirbit:                 # MULS
             return functools.partial(self._op_mul, op, True)
-        if dirbit and ss == 0 and m in (0, 4):  # ABCD
+        if dirbit and ss == 0 and m in (0, 1):  # ABCD (EA field: 0=Dn, 1=-(An))
             return functools.partial(self._op_bcd, op, True)
         if (op & 0xF1F8) == 0xC140:
             return functools.partial(self._op_exg, op, 'dd')
@@ -1538,11 +1609,11 @@ class CPU:
         width = mask.bit_length() - 1         # 7 / 15 / 31
         w = width + 1                         # 8 / 16 / 32
         if count == 0:
-            # ROXL/ROXR with a zero count clear X [C: PRM]; ROL/ROR leave
-            # X untouched. C/V/N/Z follow the usual logic flags.
+            # Zero count: N/Z from the value, V/C cleared - except ROX,
+            # where C := X and X is left unchanged [C: 680x0 suite].
             self._flags_logic(val, mask)
             if name in ('ROXL', 'ROXR'):
-                self.x = 0
+                self.c = self.x
             return val
         sb = 1 << width
         if name == 'ASL':
@@ -1573,7 +1644,10 @@ class CPU:
             return res
         if name == 'ASR':
             sv = s8(val) if size == BYTE else (s16(val) if size == WORD else s32(val))
-            self.c = (sv >> (count - 1)) & 1
+            # C takes bit (count-1) of the UNSIGNED operand: for count beyond
+            # the operand width the hardware reads 0, not the sign fill
+            # [C: 680x0 suite, real 68000]
+            self.c = (val >> (count - 1)) & 1
             self.x = self.c
             res = (sv >> count) & mask
             self.v = 0
@@ -1606,12 +1680,15 @@ class CPU:
             self._setnz(res, mask)
             return res
         if name == 'ROXR':
+            # Rotate right through X: ring of w+1 bits (operand + X at bit w).
+            # Result = low w bits of the rotated ring; C = X = the original
+            # ring bit (count-1) mod (w+1) = the last bit rotated out [C].
+            ring = w + 1
             v = (val & mask) | (self.x << w)
-            sh = count % (w + 1)
-            if sh:
-                v = ((v >> sh) | (v << (w + 1 - sh))) & ((1 << (w + 1)) - 1)
-            self.x = self.c = v & 1
-            res = (v >> 1) & mask
+            sh = count % ring
+            vp = ((v >> sh) | (v << (ring - sh))) & ((1 << ring) - 1) if sh else v
+            res = vp & mask
+            self.c = self.x = (v >> ((count - 1) % ring)) & 1
             self.v = 0
             self._setnz(res, mask)
             return res
