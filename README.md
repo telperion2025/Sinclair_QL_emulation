@@ -44,13 +44,41 @@ python3 -B -m unittest discover -s ql/tests -t .
 QL_SLOW_TESTS=1 python3 -B -m unittest discover -s ql/tests -t .
 ```
 
-Speed/accuracy knobs in `QLMachine`: `ram_contention=0.5` enables the
-display-gated DRAM wait-state model [S], `bit_accurate=True` enables BAUDX4
-IPC link timing and 100 kHz dual-track MDV bit shifters [C/S]. Both default
-off to preserve the original fast calibration.
+Speed/accuracy knobs in `QLMachine`: `QLMachine(realtime=True)` pins the
+real-hardware time base (37500 bus slots/frame) plus the hardware-derived
+ZX8301 contention factor `STOLEN_FRACTION_PAL` (~0.693) [S: MiSTer
+`ql_timing.sv`, cross-validated on real hardware by sQLux];
+`QLMachine(ram_contention=f)` sets the display-gated DRAM wait-state model
+directly, `bit_accurate=True` enables BAUDX4 IPC link timing and 100 kHz
+dual-track MDV bit shifters [C/S]. Both default off to preserve the
+original fast conformance calibration.
 
 Pygame controls: F12 or the window close button quits; Escape is the QL ESC
 key; printable keys are held until key-up so the IPC generates autorepeat.
+
+## Shakedown checklist (human pygame run)
+
+Automation covers the headless path (`SDL_VIDEODRIVER=dummy` smoke test in
+`ql/tests/test_machine.py`); this is the manual pass a human does once on a
+real display. Run:
+
+```bash
+pip install pygame
+python3 -m ql.frontends.pygame_fe --rom roms/Minerva_1.98a1.bin --scale 2
+```
+
+- [ ] Window opens at 512x256 (x2 scale) and Minerva boots to the `>` prompt
+- [ ] `MODE 8` re-sizes the window live
+- [ ] Typing reaches the ROM (try `PRINT 6*7`, EDIT recall); no doubled
+      characters when holding a key (host auto-repeat is disabled)
+- [ ] Cursor keys work; ESC sends QL ESC (does not quit); F12 / window
+      close quits
+- [ ] `BEEP` is audible and clean (44100 Hz 8-bit mono mixer); `--no-audio`
+      runs silently without errors
+- [ ] Speed feels right at realtime; attach `resources/mdv/SPACEINV.MDV`
+      and play a minute with real keys (M-D criterion)
+- [ ] Report anything odd as an issue; otherwise mark the shakedown done in
+      ROADMAP.md
 
 ## Layout
 
