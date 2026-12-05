@@ -74,7 +74,22 @@
       create/inspect/repair plus sector-level extract/inject (logical or
       physical addressing, data-only or raw; inject rewrites the data
       checksum), covered by `test_mdvtool.py`
-- [ ] ROM-level SAVE/FORMAT not exercised by the suite yet [TBD]
+- [x] ROM-level SAVE exercised (milestone 43): valid map/dir writes +
+      DIR lists the new file; residual verify/data-block phase under S6 [S]
+
+## Milestone 43 — ROM-level MDV write path (PARTIAL, 2026-12-01)
+- [x] QDOS `SAVE mdv1_x` drives the real bitstream write path (erase
+      pulse, TX byte pairs -> tape -> image); rewritten map/dir sectors
+      carry ROM-valid checksums and `DIR mdv1_` lists the new file
+      (slow test `TestMinervaMDVWrite.test_save_writes_valid_dir_and_lists_file`)
+- [x] Write-phase fixes in ql/sys/mdv.py + ql/chips/zx8302.py: write-on
+      phase snap to the block boundary (core timing is approximate, so the
+      ROM's tuned erase delay lands the head early), TX queue drain on
+      write-off (no dropped tail pair), no dropped pairs on a full drive
+      buffer, no stray writes into the inter-record gap
+- [ ] Residual [S]: the ROM's in-command post-write verify still reports
+      'bad or changed medium' and the file data block's head phase is not
+      yet aligned — bit-level head-phase timing, part of the S6 pass
 
 ## Milestone 42 — 68000 core conformance suite (DONE 2026-12-01)
 - [x] Adopted SingleStepTests/680x0 (CC0, 1,000,060 real-68000

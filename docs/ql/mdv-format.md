@@ -193,7 +193,11 @@ prints after the wait, nothing typed).
   numbers. After repair all 255 sectors are ROM-valid, and the slow
   ROM-level test `TestMinervaMDVRead.test_dir_real_dump_lists_files`
   lists `ABA_2.45`, `clone` and `Abacus` from the real cartridge.
-  ROM-level SAVE/FORMAT is still not exercised by the suite [TBD].
+  ROM-level SAVE is exercised since milestone 43: `save mdv1_x` drives
+  the erase/write bitstream path and lands ROM-valid map/dir sectors
+  (slow test TestMinervaMDVWrite). Residual [S]: the ROM's in-command
+  post-write verify still reports 'bad or changed medium' and file data
+  block head phase is unaligned - bit-level timing, S6 pass.
 - `ql/tools/mdvtool.py` creates, inspects and repairs images and now
   extracts/injects sectors (logical or physical addressing, data-only
   or raw 686-byte payloads; inject rewrites the data checksum).

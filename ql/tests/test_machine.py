@@ -1156,6 +1156,97 @@ class TestMinervaBootEcho(unittest.TestCase):
     os.path.exists(os.path.join(os.path.dirname(__file__),
                                 '..', '..', 'roms', 'Minerva_1.98a1.bin')),
     'Minerva ROM image not present')
+class TestMinervaMDVWrite(unittest.TestCase):
+    """Milestone 43: QDOS writes to MDV1 through the real bitstream write
+    path (erase pulse + TX byte pairs -> tape -> image). SAVE mdv1_x must
+    land ROM-valid map/directory sectors (checksums verified by the ROM's
+    own law) and DIR mdv1_ must list the new file afterwards.
+
+    Known residual [S]: the ROM's in-command post-write verify still
+    reports 'bad or changed medium' and the file data block's write phase
+    is not yet aligned — bit-level head-phase timing, tracked under the
+    S6 accuracy pass. The written map/dir sectors themselves are valid.
+    """
+
+    def _booted_machine(self):
+        from ql.sys.mdv import build_qdos_image
+        m = QLMachine()
+        m.zx8302.set_rtc_from_host = lambda: None
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'roms',
+                               'Minerva_1.98a1.bin'), 'rb') as f:
+            m.load_rom(f.read())
+        m.attach_mdv(build_qdos_image(
+            name='testmdv', files=[('prog', b'hello' + b'\x00' * 80)],
+            n_sectors=12))
+        m.boot()
+        for _ in range(800):
+            m.run_frame()
+        return m
+
+    def test_save_writes_valid_dir_and_lists_file(self):
+        from ql.sys.mdv import SECTOR_BYTES
+        m = self._booted_machine()
+        cart = m.zx8302.mdv.cart
+        orig = bytes(cart.data)
+
+        m.type_line('10 print "hi"')
+        m.run(60)
+        m.type_line('save mdv1_newprog')
+        m.run(2500)
+
+        # the write path marked the image dirty and changed map+dir
+        self.assertTrue(m.zx8302.mdv.dirty)
+        changed = [p for p in range(len(orig) // SECTOR_BYTES)
+                   if cart.data[p * SECTOR_BYTES:(p + 1) * SECTOR_BYTES]
+                   != orig[p * SECTOR_BYTES:(p + 1) * SECTOR_BYTES]]
+        self.assertIn(0, changed, 'map sector was not rewritten')
+        self.assertIn(1, changed, 'directory sector was not rewritten')
+        # every rewritten sector must carry ROM-valid checksums
+        for p in changed:
+            self.assertTrue(cart.blk_ck_ok(p), 'sector %d block ck bad' % p)
+            self.assertTrue(cart.data_ck_ok(p), 'sector %d data ck bad' % p)
+        self.assertIn(b'newprog', bytes(cart.data), 'dir entry missing')
+
+        # and the ROM itself lists the new file through the read path
+        sx_base = self._r32(m, 0x2807C)
+        font = self._r32(m, sx_base + 0x28)
+        orig_read8 = m.bus.read8
+        chars = []
+
+        def spy(addr):
+            if font <= addr < font + 9 * 256:
+                d = addr - font - 2
+                if d >= 0 and d % 9 == 0:
+                    chars.append(chr(d // 9 + 31))
+            return orig_read8(addr)
+
+        m.bus.read8 = spy
+        try:
+            m.type_line('dir mdv1_')
+            m.run(400)
+        finally:
+            m.bus.read8 = orig_read8
+        out = []
+        for c in chars:
+            if not out or out[-1] != c:
+                out.append(c)
+        text = ''.join(out)
+        self.assertIn('newprog', text,
+                      'DIR did not list the saved file (console %r)' % text)
+
+    @staticmethod
+    def _r32(m, a):
+        return ((m.bus.read8(a) << 24) | (m.bus.read8(a + 1) << 16) |
+                (m.bus.read8(a + 2) << 8) | m.bus.read8(a + 3))
+
+
+@unittest.skipUnless(os.environ.get('QL_SLOW_TESTS'),
+                     'slow ROM boot test; set QL_SLOW_TESTS=1')
+@unittest.skipUnless(
+    os.path.exists(os.path.join(os.path.dirname(__file__),
+                                '..', '..', 'roms', 'Minerva_1.98a1.bin')),
+    'Minerva ROM image not present')
 class TestMinervaMDVRead(unittest.TestCase):
     """Milestone 37: QDOS reads a file from MDV1 through the real
     bitstream path. The byte-pair tape model [C: MAME microdrv/zx8302,

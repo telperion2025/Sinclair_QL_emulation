@@ -435,6 +435,8 @@ class Microdrive:
         self.erase = 0
         self.write = 0
         self.tx_pairs = []              # byte pairs from the ZX8302 TX buffer
+        self._drain = False             # flush queued pairs before write-off
+        self._tx_partial = False        # odd trailing byte in the TX buffer
         self.dirty = False              # image changed by a write pulse [C]
         self.on_write = None            # callback when a pair is consumed
         # tape model state
@@ -578,6 +580,16 @@ class Microdrive:
             # "technically erase + write"]. The CPU's two-byte TX buffer
             # feeds one pair per 80us.
             left, right = self.tx_pairs.pop(0) if self.tx_pairs else (0, 0)
+            in_sec = i % PAIRS_PER_SECTOR
+            if PAIRS_HEADER <= in_sec < PAIRS_HEADER + PAIRS_REC_GAP:
+                # Stray pair written while the head was still in the
+                # inter-record gap (phase slop before the write-on snap):
+                # consume it but leave the gap erased, or the gap-ended
+                # edge the ROM's md_endgp waits for would move early.
+                if self.on_write is not None:
+                    self.on_write()
+                self.pair_pos = (self.pair_pos + 1) % len(self.tape_erased)
+                return
             self.tape_left[i] = left
             self.tape_right[i] = right
             self.tape_erased[i] = 0
@@ -586,6 +598,10 @@ class Microdrive:
                 self.cart.data[off] = left
                 self.cart.data[off + 1] = right
             self.dirty = True
+            if self._drain and not self.tx_pairs:
+                # buffer fully flushed after MDRDW drop: write head off
+                self.write = 0
+                self._drain = False
             if self.on_write is not None:
                 self.on_write()           # TX buffer drained -> TX IRQ [C]
         elif self.erase:
@@ -648,10 +664,31 @@ class Microdrive:
         was_write = self.write
         self.erase = 1 if (val & 0x08) else 0
         self.write = 1 if (val & 0x04) else 0
+        if self.write and not was_write:
+            # Phase anchor: the ROM writes blind after a fixed delay
+            # (md/write.asm erase + delay), which on real hardware lands
+            # the head exactly on the block preamble (pair 49 of the
+            # sector). Our core's approximate internal timing makes that
+            # delay cover fewer tape pairs, so snap forward out of the
+            # inter-record gap to the block boundary the ROM assumes.
+            # FORMAT (md_wblok) writes from the sector start and is left
+            # alone [S: empirical, pending the S6 bit-level timing pass].
+            self.sync()
+            in_sec = self.pair_pos % PAIRS_PER_SECTOR
+            if PAIRS_HEADER <= in_sec < PAIRS_HEADER + PAIRS_REC_GAP:
+                self.pair_pos += (PAIRS_HEADER + PAIRS_REC_GAP) - in_sec
+                self._phase = 0
         if was_write and not self.write:
-            # MDRDW dropped: discard an unfinished byte pair [C MAME
-            # zx8302.cpp mdv_control_w].
-            self.tx_pairs = []
+            # MDRDW dropped: the head keeps writing until the TX buffer has
+            # drained (the ROM's exit delay exists for exactly this) [C:
+            # MAME microdrv bit_timer keeps clocking out the buffer;
+            # Minerva md/write.asm exit delays 120us]. Only an unfinished
+            # single byte (odd count) is ever discarded.
+            if self.tx_pairs:
+                self._drain = True
+                self.write = 1          # stay in write mode until drained
+            elif self._tx_partial:
+                self.tx_pairs = []
         self.motor = self.chain & 1     # drive 1 selected -> running
 
     def read_track(self, track):
