@@ -168,7 +168,17 @@ class ZX8302:
 
     def _mdv_pair_consumed(self):
         """The tape head consumed a byte pair: TX-full clears and the
-        transmit interrupt fires [C: MAME data_w + microdrv bit_timer]."""
+        transmit interrupt fires [C: MAME data_w + microdrv bit_timer].
+        If a pair was pending because the drive buffer was full, retry it
+        now before clearing TX-full."""
+        if self.ser_mode == MODE_MDV and self.mdv_tx_pair is not None \
+                and self.mdv is not None:
+            write_pair = getattr(self.mdv, 'write_pair', None)
+            if write_pair is not None and write_pair(*self.mdv_tx_pair):
+                self.mdv_tx_pair = None
+                self.status |= 0x02   # still full: pair re-queued
+                return
+            self.mdv_tx_pair = None
         self.status &= ~0x02
         self.raise_irq(INT_TRANSMIT)
 
@@ -353,7 +363,11 @@ class ZX8302:
                 self._wire_mdv()
                 write_pair = getattr(self.mdv, 'write_pair', None)
                 if write_pair is not None and write_pair(*self.mdv_tx_pair):
+                    self.mdv_tx_pair = None
                     self.status |= 0x02   # drained by the write head [C]
+                # else: drive buffer full - the pair stays pending in
+                # mdv_tx_pair and is retried on each drain (below); never
+                # drop written data.
             return
 
         if self.status & 0x02:

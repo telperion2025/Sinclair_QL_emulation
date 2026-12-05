@@ -74,7 +74,35 @@
       create/inspect/repair plus sector-level extract/inject (logical or
       physical addressing, data-only or raw; inject rewrites the data
       checksum), covered by `test_mdvtool.py`
-- [ ] ROM-level SAVE/FORMAT not exercised by the suite yet [TBD]
+- [x] ROM-level SAVE exercised end to end (milestone 43): map + dir +
+      file-data sectors all land ROM-valid, the ROM's own post-write
+      verify passes (no 'bad or changed medium'), DIR lists the file
+
+## Milestone 43 — ROM-level MDV write path (DONE 2026-12-05)
+- [x] QDOS `SAVE mdv1_x` drives the real bitstream write path (erase
+      pulse, TX byte pairs -> tape -> image); rewritten map/dir/data
+      sectors carry ROM-valid checksums, the ROM's in-command verify
+      passes and `DIR mdv1_` lists the new file
+      (slow test `TestMinervaMDVWrite.test_save_writes_valid_dir_and_lists_file`)
+- [x] Write-phase fixes in ql/sys/mdv.py + ql/chips/zx8302.py: write-on
+      phase snap to the block boundary (core timing is approximate, so the
+      ROM's tuned erase delay lands the head early), TX queue drain on
+      write-off (no dropped tail pair), no dropped pairs on a full drive
+      buffer, no stray writes into the inter-record gap. Traced at pair
+      level: each sector write is exactly 269 pairs at sector pairs
+      49-317, block preamble/sync/header/checksum land on the image
+      bytes the ROM's reader expects, and the read-back verify passes.
+- [x] Root cause of the 'bad or changed medium' residual [C: Minerva
+      dd/mdvbu.asm new_sect + md/serve.asm]: build_qdos_image marked
+      map entries beyond the medium's capacity st_free instead of
+      st_bad (a real FORMAT marks unseen sectors $ff, md/formt.asm
+      chk_bad). The ROM's allocator scans the map DOWN from entry 254,
+      so it picked a phantom sector past the tape end; the pended
+      data-block write could never be serviced and each sector-0 pass
+      incremented the map fail counter until err_fe. Fixed in
+      build_qdos_image (map tail now st_bad; regression tests in
+      TestBuildQdosImage). The real-tape-rate (S6) variant was tested
+      and ruled out — it changed nothing.
 
 ## Milestone 42 — 68000 core conformance suite (DONE 2026-12-01)
 - [x] Adopted SingleStepTests/680x0 (CC0, 1,000,060 real-68000
