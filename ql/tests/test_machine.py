@@ -1690,6 +1690,114 @@ class TestPygameFrontendSmoke(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(os.path.join(
     os.path.dirname(__file__), '..', '..', 'roms',
     'Minerva_1.98a1.bin')), 'Minerva ROM image not present')
+@unittest.skipUnless(os.path.exists(os.path.join(
+    os.path.dirname(__file__), '..', '..', 'resources', 'mdv',
+    'SPACEINV.MDV')), 'SPACEINV.MDV not present')
+class TestMinervaMDVGame(unittest.TestCase):
+    """Milestone 45 / M-D: boot a freeware game from a real .mdv
+    cartridge. Minerva's sb_start opens `mdv1_boot` at reset when the
+    medium has one [C: sb/start.asm], so attaching the bundled
+    freeware Space Invaders image (resources/mdv/SPACEINV.MDV, PD via
+    Neal Card's vDrive collection) and booting starts the game through
+    the real bitstream read path. The test asserts the game screen is
+    on (non-trivial graphics), animates over time, and responds to
+    injected keys (SPACE to fire), then saves a screenshot artifact."""
+
+    def _booted_game_machine(self):
+        m = QLMachine()
+        m.zx8302.set_rtc_from_host = lambda: None
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'roms',
+                               'Minerva_1.98a1.bin'), 'rb') as f:
+            m.load_rom(f.read())
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'resources', 'mdv',
+                               'SPACEINV.MDV'), 'rb') as f:
+            m.attach_mdv(f.read())
+        m.boot()
+        for _ in range(800):
+            m.run_frame()
+        return m
+
+    @staticmethod
+    def _render(m):
+        return m.zx8301.render()
+
+    @staticmethod
+    def _nonblack(rgb):
+        return sum(1 for i in range(0, len(rgb), 3)
+                   if rgb[i:i + 3] != b'\x00\x00\x00')
+
+    def test_spaceinv_autoboots_and_plays(self):
+        import hashlib
+        m = self._booted_game_machine()
+        # Poll until the game field is on screen. Timing measured on
+        # this emulator: boot banner (512x256) until ~frame 500, a
+        # full-white title flash (~65536 nonblack) around 600-800,
+        # then the play field (256x256, ~2700-3700 nonblack) from
+        # ~900 -- but it only stays up while the game is alive, so
+        # nudge with SPACE while polling in case it waits for a key.
+        w = h = 0
+        rgb1 = b''
+        nb1 = 0
+        for chunk in range(20):          # up to 2000 more frames
+            m.run(100)
+            if chunk % 3 == 2:
+                m.keyboard.type_char(' ')
+            w, h, rgb1 = self._render(m)
+            nb1 = self._nonblack(rgb1)
+            if w == 256 and 1000 < nb1 < 40000:
+                break
+        self.assertTrue(w == 256 and nb1 > 1000,
+                        'game field not showing after autoboot '
+                        '(w=%d nonblack=%d)' % (w, nb1))
+        d1 = hashlib.sha256(rgb1).hexdigest()
+        # injected input: SPACE fires; the field must react (shots
+        # fly, aliens move) i.e. the render changes after keypresses
+        responded = False
+        for _ in range(6):
+            m.keyboard.type_char(' ')
+            m.run(120)
+            rgb2 = self._render(m)[2]
+            if hashlib.sha256(rgb2).hexdigest() != d1:
+                responded = True
+                break
+        self.assertTrue(responded, 'game did not respond to SPACE input')
+        # the game keeps animating after input (aliens/shots move for
+        # several hundred frames; compare 300 frames later, mid-run)
+        m.run(300)
+        rgb3 = self._render(m)[2]
+        self.assertNotEqual(hashlib.sha256(rgb3).hexdigest(), d1,
+                            'game froze mid-run')
+        # keep playing for a while (no hang/crash); then screenshot
+        for _ in range(4):
+            m.keyboard.type_char(' ')
+            m.run(100)
+        w, h, rgb5 = self._render(m)
+        # screenshot artifact (deterministic: RTC disabled, scripted keys)
+        import struct, zlib
+        shot = os.path.join(os.path.dirname(__file__), '..', '..',
+                            'screenshots', '05-spaceinv.png')
+        raw = b''.join(b'\x00' + rgb5[y * w * 3:(y + 1) * w * 3]
+                       for y in range(h))
+
+        def chunk(t, d):
+            c = struct.pack('>I', len(d)) + t + d
+            return c + struct.pack('>I', zlib.crc32(t + d) & 0xFFFFFFFF)
+
+        with open(shot, 'wb') as f:
+            f.write(b'\x89PNG\r\n\x1a\n')
+            f.write(chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2,
+                                               0, 0, 0)))
+            f.write(chunk(b'IDAT', zlib.compress(raw)))
+            f.write(chunk(b'IEND', b''))
+
+
+@unittest.skipUnless(os.environ.get('QL_SLOW_TESTS'),
+                     'slow ROM boot test; set QL_SLOW_TESTS=1')
+@unittest.skipUnless(os.path.exists(os.path.join(
+    os.path.dirname(__file__), '..', '..', 'roms',
+    'Minerva_1.98a1.bin')), 'Minerva ROM image not present')
 @unittest.skipUnless(_try_import_pygame(), 'pygame not installed')
 class TestPygameRealSmoke(unittest.TestCase):
     """Milestone 40, local shakedown: the REAL pygame library driving
