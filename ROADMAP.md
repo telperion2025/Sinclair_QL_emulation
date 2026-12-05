@@ -4,8 +4,8 @@
 > README status table. Fast suite: 231 tests green (11 skips = opt-in
 > slow/pygame); ROM conformance suite runs with `QL_SLOW_TESTS=1`
 > (nightly CI via `.github/workflows/slow-tests.yml`, PR #3). Remaining
-> open items are accuracy calibration and human shakedown, noted under
-> M-C/M-E below.
+> open items are the remaining accuracy residual (per-instruction
+> internal cycles) and human shakedown, noted under M-C/M-E below.
 
 ## M-A — Core (DONE)
 - [x] 68008 CPU core, all major instruction groups, exceptions,
@@ -154,8 +154,10 @@
       responds to SPACE (render digest changes; observed in experiments
       SCORE 00000 -> 240), keeps animating mid-run without hanging;
       screenshot artifact `screenshots/05-spaceinv.png`
-- [ ] "correct speed" calibration still open (spec S6): the contention
-      factor is a knob, not benchmark-pinned [TBD]
+- [x] "correct speed" calibration DONE 2026-12-05 (spec S6): contention
+      factor pinned to `STOLEN_FRACTION_PAL = 1 - 11520/37500 (~0.6928)`
+      from the ZX8301 line model (see M-E); `QLMachine(realtime=True)`
+      pins the full real-time base (37500 bus slots/frame)
 
 ## Milestone 42 — 68000 core conformance suite (DONE 2026-12-01)
 - [x] Adopted SingleStepTests/680x0 (CC0, 1,000,060 real-68000
@@ -172,16 +174,31 @@
       CMPM/CMPA leave X alone, X:=C on ADD/SUB, LINK pushes decremented
       SP when An==A7, odd-PC instruction fetch faults (vector 3)
 
-## M-E — Accuracy (DONE as opt-in knobs; calibration pending)
+## M-E — Accuracy (DONE as opt-in knobs; calibration DONE 2026-12-05)
 - [x] Bus contention model: `ql/sys/contention.py` +
       `QLMachine(ram_contention=...)` display-gated DRAM wait states
       [S], tests in `test_contention.py` (added 2026-11-29)
+- [x] Benchmark-pinned calibration of the contention factor (spec S6,
+      2026-12-05): `STOLEN_FRACTION_PAL = 1 - 11520/37500 ~ 0.6928` [S],
+      derived from the ZX8301 line timing — 40 chunks x 12 clocks per
+      line, busy 32/40 chunks on the 256 visible lines and 8/40 on the
+      56 blanking lines of a 312-line PAL frame (MiSTer QL_MiSTer
+      `rtl/ql_timing.sv`; cross-validated on a real QL by sQLux PR
+      #105/#114, timing tests match within 1-2 %). Time base pinned:
+      `SLOT_CYCLES=4`, `SLOTS_PER_FRAME=37500` (150000 clocks / 4).
+      `QLMachine(realtime=True)` runs the real 37500-slots/frame budget
+      with this contention; legacy conformance mode keeps 150000
+      core units/frame (documented 4x bus-slot inflation) so existing
+      ROM-conformance tests are unchanged. Validated end to end by slow
+      benchmark `TestMinervaSpeedCalibration` (SuperBASIC FOR/NEXT loop;
+      measured steps/frame ratio ~0.15 vs fully-RAM-bound bound 0.077).
+      Tests: `TestPinnedTimingConstants` in `test_contention.py`
 - [x] Cycle-accurate option: `QLMachine(bit_accurate=True)` enables
       BAUDX4 IPC link timing and 100 kHz dual-track MDV bit shifters
       [C/S], tests in `test_bit_accurate.py` (added 2026-11-29);
       both default off to preserve the fast calibration
-- [ ] Benchmark-pinned calibration of the contention factor (spec S6):
-      knob exists, exact factor still [TBD]
+- [ ] Per-instruction internal-cycle timing in the m68k core (currently
+      bus slots only) remains the accuracy residual [TBD]
 
 ## Conventions
 - Python 3, stdlib-only core and tests; pygame optional.

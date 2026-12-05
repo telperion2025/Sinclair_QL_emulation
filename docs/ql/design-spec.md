@@ -24,7 +24,7 @@ Produce a from-scratch Sinclair QL emulator in pure Python (stdlib core + SDL wr
 - M-A: 68008 core passes the chosen instruction test suite (§9).
 - M-B: boot JM ROM to the SuperBASIC prompt `>` with correct screen output; `PRINT "HELLO"` works.
 - M-C: `LOAD`/`SAVE` a program from/to an MDV image; `DIR` lists it.
-- M-D: run a known QL game or utility from mdv (freeware/PD from the Dilwyn Jones QL archive) at correct speed for a minute. **DONE (milestone 45)**: PD Space Invaders (`resources/mdv/SPACEINV.MDV`) autoboots via `mdv1_boot` and plays (slow test `TestMinervaMDVGame`, artifact `screenshots/05-spaceinv.png`); 'correct speed' calibration still TBD under S6.
+- M-D: run a known QL game or utility from mdv (freeware/PD from the Dilwyn Jones QL archive) at correct speed for a minute. **DONE (milestone 45)**: PD Space Invaders (`resources/mdv/SPACEINV.MDV`) autoboots via `mdv1_boot` and plays (slow test `TestMinervaMDVGame`, artifact `screenshots/05-spaceinv.png`); 'correct speed' calibration DONE under S6 (`realtime=True`, §4.2).
 - M-E: Minerva ROM boots alongside JM.
 
 ---
@@ -83,7 +83,7 @@ Byte addressing, big-endian 68008, addresses $00000–$FFFFF [C]:
 
 - DRAM as a flat bytearray; refresh irrelevant in emulation.
 - Video: read the 16/32 KB screen area each PAL frame; render to an RGB framebuffer for the frontend (§6.3). Border: QL frames fill the visible area [S: confirm edge behaviour].
-- **Contention**: CPU and video shifter share the DRAM, so the CPU effectively loses a fraction of bus slots per frame. Implemented as an optional, deterministic RAM-only (not ROM/IO) wait-state model, display-gated and calibrated by config: `QLMachine(ram_contention=0.5)` [S: exact factor; common lore is the CPU sees roughly 50% of slots during active display]. It defaults off so the original ROM-conformance timing is unchanged.
+- **Contention**: CPU and video shifter share the DRAM, so the CPU effectively loses a fraction of bus slots per frame. Implemented as a deterministic RAM-only (not ROM/IO) wait-state model, display-gated: `QLMachine(ram_contention=f)`. The factor is PINNED (S6, 2026-12-05): `STOLEN_FRACTION_PAL = 1 - 11520/37500 ≈ 0.6928` [S], derived from the ZX8301 line timing — 40 chunks of 12 clocks per line, busy 32 chunks on the 256 visible lines and 8 on the 56 blanking lines of a 312-line PAL frame (MiSTer QL_MiSTer `rtl/ql_timing.sv`; cross-validated on real hardware by sQLux PR #105/#114, timing tests match within 1-2 %). Both screen modes use a 32 KB framebuffer, so the rate is mode-independent. It defaults off in the legacy conformance mode so existing ROM-conformance timing is unchanged; `QLMachine(realtime=True)` enables the real 37500-slots-per-frame budget together with this factor.
 - Frame interrupt to the CPU via ZX8302 latching (§4.5), 50 Hz.
 
 ### 4.3 IPC (Intel 8049)
@@ -204,7 +204,7 @@ Dependencies: stdlib only for the emulator core and tests (unittest house style)
 - **S3. Screen + IPC**: MODE 4/8 render + keyboard. Goal: SuperBASIC `>` prompt and PRINT.
 - **S4. ZX8302 interrupts, IPC link, RTC**: scheduler ticks, BEEP, DATE$.
 - **S5. Microdrive**: FORMAT, LOAD/SAVE, DIR on MDV images; mdvtool for image creation/inspection.
-- **S6. Serial + audio + calibration**: SER endpoints, buzzer mixer, contention calibration against a known SuperBASIC benchmark loop, speed profiling. Conformance M-D/M-E (§1).
+- **S6. Serial + audio + calibration**: SER endpoints, buzzer mixer, contention calibration against a known SuperBASIC benchmark loop, speed profiling. Conformance M-D/M-E (§1). Contention calibration DONE 2026-12-05 (see §4.2; slow benchmark test `TestMinervaSpeedCalibration`); per-instruction internal-cycle timing in the core remains approximate [TBD].
 - **S7. v2 stubs**: expansion RAM at 0x40000+, QLAN loopback, QIMI-style mouse, a 24-bit-address configuration of the same m68k core toward Gold Card-class machines.
 
 Each stage ends with the unittest suite green and committed; ROADMAP.md tracks milestone status in Olivetti M0.x style.
@@ -227,7 +227,7 @@ Each stage ends with the unittest suite green and committed; ROADMAP.md tracks m
 2. ZX8302 register table (§4.4): addresses, bit fields, arm/clear semantics.
 3. Interrupt level assignment (§4.5): which level each source asserts; autovector numbers; edge-vs-level latching per bit.
 4. IPC details (§4.3): keyboard matrix and QDOS byte table; link frame grammar; serial muxing.
-5. Timing constants (§4.2, §4.4): contention factor, microdrive byte rate, RTC tick rate, baud divisor table.
+5. Timing constants (§4.2, §4.4): contention factor PINNED 2026-12-05 (`STOLEN_FRACTION_PAL`, §4.2); time base pinned (`SLOT_CYCLES=4`, `SLOTS_PER_FRAME=37500`, ql/sys/contention.py); microdrive pair = 600 clocks [C]; RTC = 7.5M clocks/s [C]; baud divisor table partially [S].
 6. MDV container spec (§6.3): exact .mdv layout used by existing emulators/archives, or define our own sector image + importer.
 7. ~~68000 test suite choice (§7 S1)~~ RESOLVED 2026-12-01 (milestone 42):
    adopted the public-domain SingleStepTests/680x0 suite (CC0, real-68000

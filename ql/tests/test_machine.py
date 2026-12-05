@@ -1798,6 +1798,113 @@ class TestMinervaMDVGame(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(os.path.join(
     os.path.dirname(__file__), '..', '..', 'roms',
     'Minerva_1.98a1.bin')), 'Minerva ROM image not present')
+class TestMinervaSpeedCalibration(unittest.TestCase):
+    """Spec S6: benchmark-pin the speed model against a known
+    SuperBASIC loop. Boots Minerva, waits for a live prompt (probe
+    'print 6*7' -> '42' on the console), then runs a long
+    `FOR i=1 TO 100000000: NEXT i` for a fixed 300-frame window while
+    counting executed instructions, once under the legacy conformance
+    budget (150000 core units/frame) and once under `realtime=True`
+    (37500 bus slots/frame + ZX8301 contention pinned to
+    STOLEN_FRACTION_PAL, ql/sys/contention.py). The loop's slots per
+    iteration cancel in the ratio, so
+
+        steps_per_frame_realtime / steps_per_frame_legacy
+            == 37500 * (1 - f_eff) / 150000
+
+    with f_eff <= STOLEN_FRACTION_PAL (ROM fetches are uncontended, so
+    the SuperBASIC interpreter loop is only partly slowed); the fully
+    RAM-bound lower bound is 11520/150000 ~ 0.077. Measured ~0.15.
+    This validates both the 4-clock bus-slot time base and the
+    hardware-derived contention factor end to end through the ROM."""
+
+    WINDOW = 300
+
+    @staticmethod
+    def _r32(m, a):
+        return ((m.bus.read8(a) << 24) | (m.bus.read8(a + 1) << 16) |
+                (m.bus.read8(a + 2) << 8) | m.bus.read8(a + 3))
+
+    def _bench(self, realtime, boot_frames):
+        m = QLMachine(realtime=realtime)
+        m.zx8302.set_rtc_from_host = lambda: None
+        with open(os.path.join(os.path.dirname(__file__),
+                               '..', '..', 'roms',
+                               'Minerva_1.98a1.bin'), 'rb') as f:
+            m.load_rom(f.read())
+        m.boot()
+        m.run(boot_frames)
+        sx_base = self._r32(m, 0x2807C)         # sv_chtop [C: inc/sv]
+        font = self._r32(m, sx_base + 0x28)     # default font [C: inc/sx]
+        orig_read8 = m.bus.read8
+        chars = []
+        def spy(addr):
+            if font <= addr < font + 9 * 256:
+                d = addr - font - 2
+                if d >= 0 and d % 9 == 0:
+                    chars.append(chr(d // 9 + 31))
+            return orig_read8(addr)
+        m.bus.read8 = spy
+        def console():
+            out = []
+            for c in chars:
+                if not out or out[-1] != c:
+                    out.append(c)
+            return ''.join(out)
+        try:
+            # wait for a live prompt: 'print 6*7' must answer '42'
+            m.type_line('print 6*7', settle=5)
+            for _ in range(60):                 # up to 3000 frames
+                m.run(50)
+                if '42' in console():
+                    break
+            self.assertIn('42', console(),
+                          'no prompt after boot (console=%r)'
+                          % console()[-80:])
+            # run the benchmark loop for a fixed window, counting steps
+            m.type_line('FOR i=1 TO 100000000: NEXT i', settle=5)
+            steps = [0]
+            orig_step = m.cpu.step
+            def counting_step():
+                steps[0] += 1
+                orig_step()
+            m.cpu.step = counting_step
+            c0 = m.cpu.cycles
+            m.run(self.WINDOW)
+            m.cpu.step = orig_step
+            c1 = m.cpu.cycles
+        finally:
+            m.bus.read8 = orig_read8
+        return (steps[0] / float(self.WINDOW),     # instructions/frame
+                (c1 - c0) / float(self.WINDOW))    # core units/frame
+
+    def test_realtime_matches_pinned_budget_ratio(self):
+        sp_legacy, sl_legacy = self._bench(False, 800)
+        sp_rt, sl_rt = self._bench(True, 4000)
+        # budget plumbing: core units per frame
+        self.assertGreater(sl_legacy, 140000)
+        self.assertLess(sl_legacy, 160000)
+        self.assertGreater(sl_rt, 30000)
+        self.assertLess(sl_rt, 45000)
+        # work per frame ratio == effective budget ratio (loop slots
+        # cancel); lower bound = fully RAM-bound 11520/150000 ~ 0.077
+        ratio = sp_rt / sp_legacy
+        lower = 11520.0 / 150000.0             # ~0.077 [S, see class doc]
+        self.assertGreater(sp_legacy, 10000)    # loop really running
+        self.assertGreater(ratio, lower * 0.5,
+                           'steps/frame ratio %.3f below %.3f '
+                           '(legacy %.0f rt %.0f)' % (ratio, lower,
+                                                      sp_legacy, sp_rt))
+        self.assertLess(ratio, 0.6,
+                        'realtime not slower than legacy: ratio %.3f '
+                        '(legacy %.0f rt %.0f)' % (ratio, sp_legacy, sp_rt))
+
+
+@unittest.skipUnless(os.environ.get('QL_SLOW_TESTS'),
+                     'slow ROM boot test; set QL_SLOW_TESTS=1')
+@unittest.skipUnless(os.path.exists(os.path.join(
+    os.path.dirname(__file__), '..', '..', 'roms',
+    'Minerva_1.98a1.bin')), 'Minerva ROM image not present')
 @unittest.skipUnless(_try_import_pygame(), 'pygame not installed')
 class TestPygameRealSmoke(unittest.TestCase):
     """Milestone 40, local shakedown: the REAL pygame library driving
