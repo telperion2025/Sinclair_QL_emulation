@@ -5,7 +5,8 @@
 > slow/pygame); ROM conformance suite runs with `QL_SLOW_TESTS=1`
 > (nightly CI via `.github/workflows/slow-tests.yml`, PR #3). Remaining
 > open items are the remaining accuracy residual (per-instruction
-> internal cycles) and human shakedown, noted under M-C/M-E below.
+> internal cycles) and the human pygame shakedown (checklist in
+> README.md "Shakedown checklist"), noted under M-C/M-E below.
 
 ## M-A — Core (DONE)
 - [x] 68008 CPU core, all major instruction groups, exceptions,
