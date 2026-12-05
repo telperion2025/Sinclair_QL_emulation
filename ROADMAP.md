@@ -1,5 +1,12 @@
 # ROADMAP
 
+> Status sync 2026-12-01: M-A through M-E are COMPLETE, matching the
+> README status table. Fast suite: 231 tests green (11 skips = opt-in
+> slow/pygame); ROM conformance suite runs with `QL_SLOW_TESTS=1`
+> (nightly CI via `.github/workflows/slow-tests.yml`, PR #3). Remaining
+> open items are accuracy calibration and human shakedown, noted under
+> M-C/M-E below.
+
 ## M-A — Core (DONE)
 - [x] 68008 CPU core, all major instruction groups, exceptions,
       autovectored interrupts (48 unit tests green)
@@ -9,9 +16,11 @@
 - [x] 70 tests green (CPU + machine layers)
 
 ## M-B — ROM boot conformance (Phase A COMPLETE 2026-11-28)
-- [x] Working ROM: Minerva 1.98a1 (user-supplied, md5 verified
-      42b8fbd18b0efe5b6c6072929887b053, per `roms/ROM_README.md`);
-      the original JS `roms/ql_jm.rom` is still unpinned [TBD]
+- [x] Working ROM: Minerva 1.98a1 (GPL freeware) **bundled at
+      `roms/Minerva_1.98a1.bin`**, md5 verified
+      42b8fbd18b0efe5b6c6072929887b053, pinned in `ql/sys/rom.py`
+      KNOWN_ROMS (PR #1, per `roms/ROM_README.md`); the original JS
+      `roms/ql_jm.rom` is still unpinned [TBD]
 - [x] Boot reaches the SuperBASIC prompt (34 boot frames + 528-frame
       F1-F4 wait + MDV not-found path), screen RAM echoes typed keys
 - [x] ROM conformance regression suite: 7 opt-in slow tests
@@ -43,13 +52,40 @@
       speaker and bare BEEP kills it [C]
 - Headless `QLMachine.type_line` delivered (milestone 33).
 
-## M-D — Storage
-- [ ] Confirm sector layout; QDOS reads a real .mdv dump
-- [ ] mdvtool sector-level extract/inject
+## M-D — Storage (DONE)
+- [x] Sector layout/container pinned (milestone 35); QDOS reads a
+      synthesized .mdv through the real bitstream path — md_serve →
+      md_sectr → md_read — `dir mdv1_` lists files (milestone 37, slow
+      test `TestMinervaMDVRead`) and the ROM boots FROM MDV (milestone
+      38, `test_boot_file_executes`)
+- [x] Real archive dump bundled (`resources/mdv/ABA245.mdv`, md5-pinned,
+      provenance in `resources/mdv/README.md`); `repair_image()`
+      normalises FS-tool dumps on `attach_mdv()` (0x0FFA header seed +
+      block/data checksums to the ROM law, blank tail formatted with the
+      medium's own name+random id) — after repair all 255 sectors are
+      ROM-valid and the slow test
+      `TestMinervaMDVRead.test_dir_real_dump_lists_files` lists
+      `ABA_2.45`, `clone`, `Abacus` at the prompt (milestone 39 + the
+      2026-11-29 completeness pass; the earlier "ROM does not settle"
+      deferral is RESOLVED — see docs/ql/mdv-format.md and
+      screenshots/04-mdv-dir.png)
+- [x] MDV write path: erase/write pulses commit byte pairs to the tape
+      timeline (`MicrodriveCartridge.write_pair`); `mdvtool` does
+      create/inspect/repair plus sector-level extract/inject (logical or
+      physical addressing, data-only or raw; inject rewrites the data
+      checksum), covered by `test_mdvtool.py`
+- [ ] ROM-level SAVE/FORMAT not exercised by the suite yet [TBD]
 
-## M-E — Accuracy
-- [ ] Bus contention model (config knob exists: `QLMachine(contention=)`)
-- [ ] Cycle-accurate ZX8302 (bit-clock IPC link, MDV bitstream)
+## M-E — Accuracy (DONE as opt-in knobs; calibration pending)
+- [x] Bus contention model: `ql/sys/contention.py` +
+      `QLMachine(ram_contention=...)` display-gated DRAM wait states
+      [S], tests in `test_contention.py` (added 2026-11-29)
+- [x] Cycle-accurate option: `QLMachine(bit_accurate=True)` enables
+      BAUDX4 IPC link timing and 100 kHz dual-track MDV bit shifters
+      [C/S], tests in `test_bit_accurate.py` (added 2026-11-29);
+      both default off to preserve the fast calibration
+- [ ] Benchmark-pinned calibration of the contention factor (spec S6):
+      knob exists, exact factor still [TBD]
 
 ## Conventions
 - Python 3, stdlib-only core and tests; pygame optional.
