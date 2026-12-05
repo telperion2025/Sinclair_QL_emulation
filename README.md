@@ -16,7 +16,7 @@ serial, sound), and two Microdrive cartridges.
 Spec-first project (house convention: spec before code, [C]/[S]/[TBD]
 confidence marks, never guess past [TBD]). Milestones **M-A through M-E are
 complete**; see `ROADMAP.md` for details and accuracy caveats. The fast suite
-has 240 tests (10 optional/pygame/slow-only skips); the opt-in slow suite runs
+has 256 tests (15 optional/pygame/slow-only skips); the opt-in slow suite runs
 the same binary ROM-conformance scenarios with Minerva 1.98a1.
 
 | Milestone | Content | Status |
