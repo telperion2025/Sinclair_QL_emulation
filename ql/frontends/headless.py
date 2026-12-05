@@ -1,8 +1,9 @@
 """Headless front-end: boot the QL from the CLI, no dependencies.
 
 Usage:
-    python3 -m ql.frontends.headless --rom roms/ql_jm.rom --frames 50
-    python3 -m ql.frontends.headless --rom roms/ql_jm.rom --ppm shot.ppm
+    python3 -m ql.frontends.headless --rom roms/Minerva_1.98a1.bin --frames 50
+    python3 -m ql.frontends.headless --rom roms/Minerva_1.98a1.bin --ppm shot.ppm
+    # or a user-supplied Sinclair ROM: --rom roms/ql_jm.rom
 """
 
 import argparse
