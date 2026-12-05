@@ -18,3 +18,10 @@ jobs:
         env:
           QL_SLOW_TESTS: '1'
         run: python3 -m unittest discover -s ql/tests -t .
+      - name: Fetch public-domain 680x0 single-step suite (CC0)
+        run: |
+          gh api repos/SingleStepTests/680x0/tarball > /tmp/680x0.tgz
+          tar xzf /tmp/680x0.tgz -C /tmp
+          mv /tmp/SingleStepTests-680x0-* /tmp/680x0
+      - name: 68000 core conformance (capped subset, ~1k tests/mnemonic; budget = known residual)
+        run: python3 -m ql.tools.m68k_suite --suite /tmp/680x0 --max-per-file 1000 --max-failures 150

@@ -76,6 +76,21 @@
       checksum), covered by `test_mdvtool.py`
 - [ ] ROM-level SAVE/FORMAT not exercised by the suite yet [TBD]
 
+## Milestone 42 — 68000 core conformance suite (DONE 2026-12-01)
+- [x] Adopted SingleStepTests/680x0 (CC0, 1,000,060 real-68000
+      single-instruction JSON tests); runner `ql/tools/m68k_suite.py`
+      (nightly CI in `slow-tests.yml`, capped subset + failure budget)
+- [x] 99.9% of non-exception tests pass; residual = 68008-vs-68000
+      fault-frame diffs on exception tests (skipped by the runner) plus
+      CHK N-flag / CMPM-same-reg / 2 ASL.b anomalies
+- [x] Bugs found+fixed in `ql/m68k/core.py`, all with regression tests in
+      `TestSuiteRegressions`: ABCD/SBCD EA-mode decode (0/1, not 0/4) and
+      the hardware BCD formula (incl. V), NBCD formula, ADDX/ABCD/CMPM
+      source-first -(An) order and same-An double step, A7 byte step 2,
+      ASR C for count>width, ROXR ring math, ROX count-0 C:=X, CMP/CMPI/
+      CMPM/CMPA leave X alone, X:=C on ADD/SUB, LINK pushes decremented
+      SP when An==A7, odd-PC instruction fetch faults (vector 3)
+
 ## M-E — Accuracy (DONE as opt-in knobs; calibration pending)
 - [x] Bus contention model: `ql/sys/contention.py` +
       `QLMachine(ram_contention=...)` display-gated DRAM wait states

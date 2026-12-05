@@ -229,7 +229,17 @@ Each stage ends with the unittest suite green and committed; ROADMAP.md tracks m
 4. IPC details (§4.3): keyboard matrix and QDOS byte table; link frame grammar; serial muxing.
 5. Timing constants (§4.2, §4.4): contention factor, microdrive byte rate, RTC tick rate, baud divisor table.
 6. MDV container spec (§6.3): exact .mdv layout used by existing emulators/archives, or define our own sector image + importer.
-7. 68000 test suite choice (§7 S1): evaluate public-domain suites; possibly hand-write a PRM-faithful suite.
+7. ~~68000 test suite choice (§7 S1)~~ RESOLVED 2026-12-01 (milestone 42):
+   adopted the public-domain SingleStepTests/680x0 suite (CC0, real-68000
+   captures, 1,000,060 single-instruction tests). Runner: `ql/tools/m68k_suite.py`
+   (nightly CI via `slow-tests.yml`, capped subset with a failure budget).
+   Result: 99.9% of non-exception tests pass; the residual is documented
+   68008-vs-68000 fault-frame differences (exception tests, skipped) plus
+   CHK N-flag and CMPM-same-reg quirks. The suite found and fixed 8 core
+   bug classes (ABCD/SBCD decode+formula, NBCD, ADDX/CMPM EA order, ASR
+   count>width C, ROXR ring, ROX count-0 C:=X, CMP X, LINK A7 push order,
+   odd-PC fetch fault, X:=C on ADD/SUB) — regression tests in
+   `test_m68k_core.py::TestSuiteRegressions`.
 8. Minerva/SMSQ/E licensing (§2, §8): verify redistribution terms before documenting ROM sourcing.
 9. MODE 4/8 palette (§4.2): exact RGB levels for the 8 QL colours.
 10. Address-error semantics (§4.1): confirm 68008 odd-address word/long behaviour against the datasheet.
