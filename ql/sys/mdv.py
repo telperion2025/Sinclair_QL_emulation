@@ -344,10 +344,19 @@ def build_qdos_image(name='testmdv', files=(('prog', b''),),
     [C: structures per Minerva inc/md + dd/mdvop.asm + formt.asm]"""
     if len(name) > 10:
         raise ValueError('medium name too long')
-    # map: sector 0 = map itself, 1 = directory, 2+ = files [C formt]
-    map_w = [(ST_FREE, 0)] * 256
+    # map: sector 0 = map itself, 1 = directory, 2+ = files [C formt].
+    # Sectors beyond the medium's capacity are st_bad, NEVER st_free:
+    # a real FORMAT marks every unseen sector $ff ("make bad sector ff,
+    # dodgy fe, good fd" [C md/formt.asm chk_bad]). Marking them free
+    # made the ROM's new_sect (dd/mdvbu.asm look_top/loop_fd scans down
+    # from map entry 254) allocate a phantom sector beyond the tape, so
+    # SAVE pended a data-block write the gap server could never service
+    # and the map fail counter ran to err_fe ("bad or changed medium").
+    map_w = [(ST_BAD, 0)] * 256
     map_w[0] = (ST_MAP, 0)
     map_w[1] = (0, 0)
+    for s in range(2 + len(files), n_sectors):
+        map_w[s] = (ST_FREE, 0)
     sectors = {}
     # directory data: entry 0 = directory itself, then one entry per
     # file; file numbers are 1..n (entry index = file number) [C]

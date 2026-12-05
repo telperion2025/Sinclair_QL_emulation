@@ -6,8 +6,9 @@ import os
 import tempfile
 import unittest
 
-from ql.sys.mdv import (DATA, DAT_CK, SECTOR_BYTES, MicrodriveCartridge,
-                        build_sector, checksum, read_le16)
+from ql.sys.mdv import (DATA, DAT_CK, SECTOR_BYTES, ST_BAD, ST_FREE, ST_MAP,
+                        MicrodriveCartridge, build_qdos_image, build_sector,
+                        checksum, read_le16)
 from ql.tools.mdvtool import main
 
 
@@ -83,6 +84,37 @@ class TestMdvTool(unittest.TestCase):
         rc, out = self.run_tool('extract', self.img, '99', self.out)
         self.assertEqual(rc, 1)
         self.assertIn('no sector numbered 99', out)
+
+
+class TestBuildQdosImage(unittest.TestCase):
+    """The synthetic QDOS image must mark sectors beyond the medium's
+    capacity st_bad, never st_free: a real FORMAT marks unseen sectors
+    $ff [C md/formt.asm chk_bad], and the ROM's new_sect scans the map
+    DOWN from entry 254 (dd/mdvbu.asm look_top), so a phantom free
+    entry beyond the tape made SAVE allocate a nonexistent sector and
+    the gap server's map fail counter run to err_fe."""
+
+    def _map_words(self, img):
+        sec0 = img[:SECTOR_BYTES]
+        return [(sec0[DATA + 2 * i], sec0[DATA + 2 * i + 1])
+                for i in range(256)]
+
+    def test_map_marks_beyond_capacity_bad(self):
+        img = build_qdos_image(name='testmdv',
+                              files=[('prog', b'hello' + b'\x00' * 80)],
+                              n_sectors=12)
+        words = self._map_words(img)
+        self.assertEqual(words[0][0], ST_MAP)
+        self.assertEqual(words[1], (0, 0))
+        self.assertEqual(words[2], (1, 0))          # prog = file 1
+        self.assertTrue(all(w[0] == ST_FREE for w in words[3:12]))
+        self.assertTrue(all(w[0] == ST_BAD for w in words[12:]))
+
+    def test_map_free_tail_follows_n_sectors(self):
+        img = build_qdos_image(name='t', files=[], n_sectors=5)
+        words = self._map_words(img)
+        self.assertTrue(all(w[0] == ST_FREE for w in words[2:5]))
+        self.assertTrue(all(w[0] == ST_BAD for w in words[5:]))
 
 
 if __name__ == '__main__':

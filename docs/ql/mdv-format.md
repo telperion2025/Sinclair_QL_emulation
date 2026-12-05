@@ -68,6 +68,15 @@ verifies the **block-header checksum** and **data checksum** in
 | 0xFE  | grot: old map copy kept during format      |
 | 0xFF  | bad sector (st_bad)                       |
 
+Format's final map pass "make[s] bad sector ff, dodgy fe, good fd"
+[C: `md/formt.asm` chk_bad]: every sector it could not verify is
+st_bad, and so is every sector beyond the medium's capacity (never
+seen). Image builders MUST mark map entries past the last physical
+sector st_bad, not st_free — the ROM's allocator (`dd/mdvbu.asm`
+new_sect) scans the map DOWN from entry 254 and would otherwise
+allocate a phantom sector past the tape end (this was the milestone-43
+'bad or changed medium' residual).
+
 Format writes each sector header via `md_wblok` (14 bytes) followed by
 a 610-byte "long block"; the file-block write path (gap server,
 `md/serve.asm`) writes blocks via `md_write` with the sector's map
@@ -193,11 +202,16 @@ prints after the wait, nothing typed).
   numbers. After repair all 255 sectors are ROM-valid, and the slow
   ROM-level test `TestMinervaMDVRead.test_dir_real_dump_lists_files`
   lists `ABA_2.45`, `clone` and `Abacus` from the real cartridge.
-  ROM-level SAVE is exercised since milestone 43: `save mdv1_x` drives
-  the erase/write bitstream path and lands ROM-valid map/dir sectors
-  (slow test TestMinervaMDVWrite). Residual [S]: the ROM's in-command
-  post-write verify still reports 'bad or changed medium' and file data
-  block head phase is unaligned - bit-level timing, S6 pass.
+  ROM-level SAVE works end to end since milestone 43: `save mdv1_x`
+  drives the erase/write bitstream path and lands ROM-valid map, dir
+  AND file-data sectors; the ROM's own in-command post-write verify
+  passes and `DIR mdv1_` lists the new file (slow test
+  TestMinervaMDVWrite). The former 'bad or changed medium' residual was
+  an image-builder bug, not bit-level timing: build_qdos_image marked
+  map entries beyond the tape st_free instead of st_bad, so the ROM's
+  top-down sector allocator picked a nonexistent sector and the pended
+  data write could never be serviced (see the special-file-numbers
+  note above).
 - `ql/tools/mdvtool.py` creates, inspects and repairs images and now
   extracts/injects sectors (logical or physical addressing, data-only
   or raw 686-byte payloads; inject rewrites the data checksum).
