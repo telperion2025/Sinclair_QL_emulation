@@ -103,3 +103,7 @@ the purposes of development** of this emulator. Unless informed otherwise, all
 ROM and disk images in this repository are **presumed to be abandonware**. If
 you hold rights to an image and object to its presence, please open an issue
 and it will be removed promptly.
+
+## Licence
+
+Copyright (c) 2026 Andrew Christison, under the MIT licence: see [LICENSE](LICENSE). The ROMs, disk images, manuals and books in `roms/` and `resources/` belong to others and keep their own terms: see [ROM_DISCLAIMER.md](resources/ROM_DISCLAIMER.md). Minerva is under the GPL.

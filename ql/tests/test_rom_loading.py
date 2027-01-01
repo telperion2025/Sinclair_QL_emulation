@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Fast stdlib tests for ROM loading and MD5 pinning.
 
 No real ROM binary is needed: a synthetic image is temporarily pinned in

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Tests for the optional pygame front-end, using a tiny pygame shim."""
 import unittest
 from types import SimpleNamespace

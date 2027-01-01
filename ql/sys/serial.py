@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """SER1/SER2 host endpoints for the QL's RS232 ports. [S]
 
 The ZX8302 serialises bytes written to $18022; the 8049 IPC receives the

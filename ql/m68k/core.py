@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """68008 CPU core for the Sinclair QL emulator.
 
 House pattern (docs/ql/design-spec.md §4.1): standalone single-file core,

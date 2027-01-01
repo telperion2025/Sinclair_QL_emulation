@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """QL bus glue: CPU + memory map + ZX8302 + ZX8301 + IPC + scheduler.
 
 Timing: the 68008 runs at 7.5 MHz [C]; the video frame is 50 Hz [C], so a

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Headless front-end: boot the QL from the CLI, no dependencies.
 
 Usage:

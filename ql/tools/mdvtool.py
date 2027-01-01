@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """mdvtool: inspect / build / repair / extract / inject .mdv images.
 
     python3 -m ql.tools.mdvtool info cart.mdv

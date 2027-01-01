@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Unit tests for the MCS-48 core (ql/ipc/mcs48.py).
 
 Each test builds a tiny program in RAM-as-ROM and checks state. The

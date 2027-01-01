@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Tests for the 68008 core (ql.m68k.core). House style: stdlib unittest."""
 
 import unittest

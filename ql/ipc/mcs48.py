@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """MCS-48 (8048/8049) CPU core for the QL IPC second processor.
 
 Table-driven core in the house style (see ql/m68k/core.py). Encodings and

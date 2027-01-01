@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """ZX8302 ULA: RTC, status, interrupt control, IPC link, MDV control. [C]
 
 Register facts from MAME zx8302.cpp + Minerva m/inc/pc + int2.asm:

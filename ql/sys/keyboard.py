@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Keyboard front-end glue: maps abstract key names to the IPC model.
 
 The QL keyboard matrix is owned by the IPC (see ql/ipc/ipc8049.py; the
