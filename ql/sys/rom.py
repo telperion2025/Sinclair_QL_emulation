@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """ROM loading and MD5 verification.
 
 QL ROM images are 0x4000 bytes (16KB), or 0xC000 bytes for full-region

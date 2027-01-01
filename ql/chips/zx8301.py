@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """ZX8301 display ULA: MODE 4 / MODE 8 planar shifter. [C]
 
 Display control register (written at 0x18063):

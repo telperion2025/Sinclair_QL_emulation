@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """ZX8301/CPU RAM bus contention model. [S]
 
 The 68008 and the ZX8301 display shifter share the 128 KB DRAM. During

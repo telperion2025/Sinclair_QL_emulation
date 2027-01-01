@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Tests for the opt-in bit-accurate link/MDV clocking [S]."""
 
 import unittest

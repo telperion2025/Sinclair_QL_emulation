@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Pygame front-end (soft dependency). [S]
 
 The emulator core is stdlib-only; pygame is optional. If missing, the

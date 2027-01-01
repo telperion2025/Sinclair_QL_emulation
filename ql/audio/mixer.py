@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """IPC piezo buzzer: parameter decode + square-wave waveform. [C/S]
 
 The QL has one bit-driven piezo speaker. Minerva's `bp/beep.asm` sends an

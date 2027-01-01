@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Machine-layer tests: memory map, ZX8302, ZX8301, glue. stdlib unittest."""
 
 import os

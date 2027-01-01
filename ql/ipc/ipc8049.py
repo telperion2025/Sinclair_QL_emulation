@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """IPC 8049: keyboard, sound and serial-link functional model. [C]
 
 Bit-granular 2-wire link protocol, per Minerva m/inc/ipcmd + m/ip/int.asm

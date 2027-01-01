@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Tests for the IPC piezo sound parameter decode and waveform. [C/S]"""
 
 import unittest

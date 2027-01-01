@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Execution tracer for debugging the QL at the instruction level.
 
 Attach with: machine._trace = make_tracer(machine, max_lines=100000)

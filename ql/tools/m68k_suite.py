@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Run the public-domain SingleStepTests/680x0 68000 suite against ql.m68k.core.
 
 The suite (CC0, https://github.com/SingleStepTests/680x0) is one JSON array

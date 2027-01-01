@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Microdrive (MDV) subsystem: sector-level .mdv image model + the
 functional byte-pair tape/drive model the ZX8302 reads. [C]
 

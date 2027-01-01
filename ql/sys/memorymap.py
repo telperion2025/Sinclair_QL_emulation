@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """QL system memory map (68008 1MB address space, MAME-faithful decode). [C]
 
 Layout (from MAME ql.cpp + Sinclair Service Manual):

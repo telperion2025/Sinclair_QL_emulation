@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Tests for mdvtool sector extract/inject [S]."""
 
 import contextlib

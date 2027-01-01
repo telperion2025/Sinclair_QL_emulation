@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Andrew Christison. MIT licence, see LICENSE.
 """Reconstruct the QL IPC 8049 firmware image from the Reeves disassembly.
 
 The ipc8049.txt listing (JV 970715) embeds the raw bytes of the 2 KB 8049
